@@ -1,0 +1,47 @@
+[data-gcb-draft] { white-space: pre-wrap; }
+
+[data-gcb-ui="task"] {
+  --gcb-tool-bg: #edf5fa;
+  --gcb-tool-fg: #233c4b;
+  --gcb-tool-border: #c7d9e4;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0.35rem 0 0.75rem;
+  padding: 0.25rem;
+  border: 1px solid var(--gcb-tool-border);
+  border-radius: 0.5rem;
+  background: var(--gcb-tool-bg);
+  color: var(--gcb-tool-fg);
+  font: 500 12px/1.5 system-ui, sans-serif;
+}
+
+[data-gcb-ui="task"] > button {
+  padding: 0.3rem 0.65rem;
+  border: 0;
+  border-radius: 0.35rem;
+  background: #195785;
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+[data-gcb-ui="task"] > button:disabled { opacity: 0.65; cursor: wait; }
+[data-gcb-ui="task"] > span { padding-right: 0.4rem; }
+[data-gcb-ui="task"][data-state="ok"] > span { color: #14786f; }
+[data-gcb-ui="task"][data-state="failed"] > span,
+[data-gcb-ui="task"][data-state="timeout"] > span { color: #af3049; }
+
+@media (prefers-color-scheme: dark) {
+  [data-gcb-ui="task"] {
+    --gcb-tool-bg: #173043;
+    --gcb-tool-fg: #d8e9f2;
+    --gcb-tool-border: #3b5a70;
+  }
+  [data-gcb-ui="task"] > button { background: #2c6794; }
+  [data-gcb-ui="task"][data-state="ok"] > span { color: #75ded1; }
+  [data-gcb-ui="task"][data-state="failed"] > span,
+  [data-gcb-ui="task"][data-state="timeout"] > span { color: #ff9bae; }
+}

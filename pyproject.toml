@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-codex-bridge"
+version = "0.2.0"
+description = "Lightweight local bridge connecting Gemini Web/PWA to local Codex CLI and DeepSeek Harness."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["gemini", "codex", "deepseek-harness", "dsh", "chrome-extension", "local-agent", "bridge"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.scripts]
+gemini-codex-bridge = "bridge.cli:main"
+gcb = "bridge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["bridge*"]

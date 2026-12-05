@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini-Codex Bridge</title>
+  <link rel="stylesheet" href="sidepanel.css">
+  <script defer src="protocol.js"></script>
+  <script defer src="sidepanel.js"></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <img src="icons/icon48.png" width="36" height="36" alt="">
+      <h1>Gemini-Codex<br>Bridge</h1>
+      <span id="connection-status" class="connection-status" data-state="offline" role="status">
+        <span class="status-dot" aria-hidden="true"></span><span id="connection-label">Disconnected</span>
+      </span>
+    </header>
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section class="card connection" aria-label="Connection and workspace">
+      <details id="connection-settings" open>
+        <summary>Connection settings</summary>
+        <form id="connection-form">
+          <label>Bridge URL <input id="bridge-url" type="url" value="http://127.0.0.1:8765" required spellcheck="false"></label>
+          <label>Pairing token <input id="pairing-token" type="password" required autocomplete="off" spellcheck="false"></label>
+          <div class="actions">
+            <button class="primary" type="submit">Save &amp; connect</button>
+            <button id="disconnect" type="button">Disconnect</button>
+          </div>
+        </form>
+      </details>
+      <div class="backend-bar" lang="zh">
+        <span class="backend-label">本地执行后端</span>
+        <fieldset class="segmented segmented-two" aria-label="Local agent backend">
+          <label><input type="radio" name="backend" value="codex" checked><span>Codex</span></label>
+          <label><input type="radio" name="backend" value="dsh"><span>DeepSeek Harness</span></label>
+        </fieldset>
+      </div>
+      <p id="workspace-unbound" class="workspace-empty" lang="zh" hidden>尚未绑定目录。可以直接新建空白会话，也可以接管本地历史会话。</p>
+      <dl class="workspace">
+        <div class="wide"><dt id="session-label">Codex session</dt><dd id="session-title">—</dd></div>
+        <div class="wide"><dt>Workspace</dt><dd id="workspace">—</dd></div>
+        <div><dt>Git branch</dt><dd id="branch">—</dd></div>
+        <div><dt id="cli-label">Codex CLI</dt><dd id="codex-version">—</dd></div>
+        <div class="wide thread"><div><dt>Thread</dt><dd id="thread">—</dd></div><button id="reset-thread" type="button">Reset Thread</button></div>
+      </dl>
+      <div class="actions session-actions" lang="zh">
+        <button id="inject-handoff" type="button" disabled>注入交接上下文到 Gemini</button>
+        <label class="inline"><span class="sr-only">交接语言</span>
+          <select id="handoff-lang"><option value="zh">中文</option><option value="en">English</option></select>
+        </label>
+        <button id="switch-session" type="button" aria-controls="sessions-picker">切换会话</button>
+        <label class="inline handoff-mode">交接模式
+          <select id="handoff-mode">
+            <option value="auto">完整历史（超长自动转附件）</option>
+            <option value="file">始终附件上传完整历史</option>
+            <option value="summary">精简摘要（9000字）</option>
+          </select>
+        </label>
+      </div>
+      <div id="handoff-fallback" class="handoff-fallback" lang="zh" hidden>
+        <p id="handoff-fallback-status" class="muted" role="status" hidden></p>
+        <div class="actions">
+          <button id="download-transcript" type="button">下载完整历史 .md</button>
+          <button id="send-transcript-chunks" type="button" hidden>多轮分段自动发送</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="new-workspace-title" lang="zh">
+      <h2 id="new-workspace-title">新建空白会话</h2>
+      <form id="new-workspace-form">
+        <div class="actions">
+          <button id="new-session-inject" class="primary" type="submit" disabled>新建会话并注入开场提示词</button>
+          <button id="new-session-bind" type="button" disabled>仅开新会话</button>
+        </div>
+        <div class="workspace-picker-row">
+          <label class="sr-only" for="new-workspace-path">工作目录（可选，默认自动选用）</label>
+          <input id="new-workspace-path" type="text" list="recent-workspaces" placeholder="留空自动使用默认目录" aria-describedby="workspace-status" spellcheck="false">
+          <button id="pick-workspace" type="button" disabled>选择文件夹…</button>
+        </div>
+        <datalist id="recent-workspaces"></datalist>
+        <p id="workspace-status" class="muted" role="status" hidden></p>
+      </form>
+    </section>
+
+    <section class="card" aria-label="本地会话接力" lang="zh">
+      <details id="sessions-picker">
+        <summary id="sessions-summary">Codex 会话接力</summary>
+        <form id="sessions-form" class="session-search">
+          <label class="sr-only" for="sessions-query">搜索 Codex 历史会话</label>
+          <input id="sessions-query" type="search" placeholder="按标题、路径、分支或 ID 搜索" spellcheck="false">
+          <button id="sessions-refresh" type="submit">刷新</button>
+        </form>
+        <div class="actions session-filters">
+          <label class="inline"><input id="sessions-archived" type="checkbox"> 包含归档</label>
+          <label class="inline"><input id="sessions-subagents" type="checkbox"> 包含子代理</label>
+        </div>
+        <p id="sessions-status" class="muted" role="status"></p>
+        <div id="sessions-list" class="sessions-list"></div>
+      </details>
+    </section>
+
+    <section class="card automation" aria-labelledby="automation-title">
+      <div class="card-title"><h2 id="automation-title">Automation</h2><span id="turn-counter" class="counter" hidden>Turn 0 / 5</span></div>
+      <fieldset class="segmented" aria-label="Automation mode">
+        <label><input type="radio" name="mode" value="manual"><span>Manual</span></label>
+        <label><input type="radio" name="mode" value="semi" checked><span>Semi-Auto</span></label>
+        <label><input type="radio" name="mode" value="full"><span>Full-Auto</span></label>
+      </fieldset>
+      <div id="auto-options" class="auto-options" hidden>
+        <label class="inline">Max turns <input id="max-turns" type="number" min="1" max="20" value="5"></label>
+        <label class="inline"><input id="pause-on-failure" type="checkbox" checked> Pause on failure</label>
+        <button id="reset-counter" type="button">Reset Counter</button>
+        <button id="resume-auto" type="button" hidden>Resume Full-Auto</button>
+      </div>
+      <p id="page-status" class="muted">Looking for a Gemini tab…</p>
+      <button id="stop" class="danger" type="button">⏹ Stop / Cancel</button>
+    </section>
+
+    <section class="card composer" aria-labelledby="task-title">
+      <div class="card-title"><h2 id="task-title">Task composer</h2><span id="queue-count" class="counter" hidden></span></div>
+      <label for="prompt" class="sr-only">Codex prompt</label>
+      <textarea id="prompt" rows="5" placeholder="Write a task for Codex or select a task from Gemini." spellcheck="false"></textarea>
+      <p id="task-options" class="muted" hidden></p>
+      <div class="composer-options">
+        <label class="inline"><input id="new-thread" type="checkbox"> New Thread</label>
+        <label class="inline">Sandbox
+          <select id="sandbox">
+            <option value="">Bridge default</option>
+            <option value="read-only">read-only</option>
+            <option value="workspace-write">workspace-write</option>
+            <option value="danger-full-access">danger-full-access</option>
+          </select>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="run" class="primary" type="button">▶ Run in Codex</button>
+        <button id="skip" type="button">Skip</button>
+      </div>
+    </section>
+
+    <section class="card output" aria-label="Tasks and diagnostics">
+      <div class="tabbar" role="tablist" aria-label="Task views">
+        <button id="live-tab" role="tab" type="button" aria-selected="true" aria-controls="live-view">Live &amp; Receipt</button>
+        <button id="history-tab" role="tab" type="button" aria-selected="false" aria-controls="history-view" tabindex="-1">History</button>
+        <button id="tools-tab" role="tab" type="button" aria-selected="false" aria-controls="tools-view" tabindex="-1">Tools &amp; Selectors</button>
+      </div>
+      <div id="live-view" class="tab-view" role="tabpanel" aria-labelledby="live-tab" tabindex="0">
+        <h2>Live activity</h2>
+        <div id="logs" class="console" role="log" aria-label="Codex activity" tabindex="0"></div>
+        <h2>Receipt</h2>
+        <pre id="receipt" class="receipt" tabindex="0">The task receipt will appear here.</pre>
+        <div class="actions">
+          <button id="fill-receipt" type="button">Fill into Gemini</button>
+          <button id="send-receipt" type="button">Fill &amp; Send</button>
+          <button id="copy-receipt" type="button">Copy Receipt</button>
+          <button id="view-diff" type="button" aria-controls="diff-panel" aria-expanded="false">View Git Diff</button>
+        </div>
+        <section id="diff-panel" class="nested-panel" hidden>
+          <h3>Working tree diff</h3>
+          <pre id="diff" tabindex="0"></pre>
+        </section>
+      </div>
+      <div id="history-view" class="tab-view" role="tabpanel" aria-labelledby="history-tab" tabindex="0" hidden>
+        <h2>Recent tasks</h2>
+        <div id="history" class="history-list"></div>
+      </div>
+      <div id="tools-view" class="tab-view tools" role="tabpanel" aria-labelledby="tools-tab" tabindex="0" hidden>
+        <h2>Bootstrap Gemini</h2>
+        <div class="tool-row">
+          <button id="zh-fill" type="button">Inject Bootstrap Prompt (中文)</button><button id="zh-copy" type="button">Copy 中文</button>
+          <button id="en-fill" type="button">Inject Bootstrap Prompt (English)</button><button id="en-copy" type="button">Copy EN</button>
+        </div>
+        <h2>Gemini page</h2>
+        <div class="actions">
+          <button id="scan" type="button">Re-scan Page</button>
+          <button id="diagnose" type="button">Run DOM Diagnostics</button>
+        </div>
+        <div id="diagnostics"></div>
+        <label>Custom selectors (JSON)
+          <textarea id="selector-editor" class="mono" rows="6" spellcheck="false" aria-describedby="selector-help">{}</textarea>
+        </label>
+        <p id="selector-help" class="muted">Use arrays of CSS selectors. Custom entries are tried before the defaults.</p>
+        <div class="actions">
+          <button id="save-selectors" class="primary" type="button">Save Selectors</button>
+          <button id="reset-selectors" type="button">Reset Selectors</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

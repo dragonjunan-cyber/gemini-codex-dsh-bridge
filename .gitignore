@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.pyc
+.gcb-state.json
+.gcb-state.json.*.tmp
+.pytest_cache/
+*.egg-info/
+.venv/
+build/
+dist/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
