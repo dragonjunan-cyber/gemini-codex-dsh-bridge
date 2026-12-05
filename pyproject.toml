@@ -25,6 +25,11 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 
+[project.urls]
+Homepage = "https://github.com/dragonjunan-cyber/gemini-codex-dsh-bridge"
+Repository = "https://github.com/dragonjunan-cyber/gemini-codex-dsh-bridge"
+Issues = "https://github.com/dragonjunan-cyber/gemini-codex-dsh-bridge/issues"
+
 [project.scripts]
 gemini-codex-bridge = "bridge.cli:main"
 gcb = "bridge.cli:main"

@@ -46,8 +46,8 @@
 ### 方式一：直接运行（推荐，零安装）
 
 ```bash
-git clone https://github.com/<your-org>/gemini-codex-bridge.git
-cd gemini-codex-bridge
+git clone https://github.com/dragonjunan-cyber/gemini-codex-dsh-bridge.git
+cd gemini-codex-dsh-bridge
 
 # Windows
 python -m bridge
