@@ -33,6 +33,8 @@ class RunResult:
     thread_id: str | None = None
     summary: str = ""
     commands: list[dict] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    file_changes: list[str] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
     stderr: str = ""
 
@@ -157,6 +159,10 @@ class _EventStream:
             message = item["text"]
             if item_type == "agent_message" and message.strip():
                 self.agent_message = message
+            elif item_type == "reasoning" and kind == "item.completed" and message.strip():
+                thought = message.strip()
+                if len(self.result.reasoning) < 20 and (not self.result.reasoning or self.result.reasoning[-1] != thought):
+                    self.result.reasoning.append(thought[:800])
         elif item_type == "command_execution":
             command = {
                 "command": item.get("command", ""), "aggregated_output": item.get("aggregated_output", ""),
@@ -170,6 +176,9 @@ class _EventStream:
             changes = item.get("changes")
             files = [change["path"] for change in changes
                      if isinstance(change, dict) and isinstance(change.get("path"), str)] if isinstance(changes, list) else []
+            for path in files:
+                if path not in self.result.file_changes:
+                    self.result.file_changes.append(path)
             progress["files"] = files
             message = ", ".join(files) or message
         elif item_type == "mcp_tool_call":

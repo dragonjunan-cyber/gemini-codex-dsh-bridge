@@ -13,24 +13,31 @@ from .codex_sessions import _clip, _date, _text, canonical_cwd, clean_cwd
 from .dsh_locator import resolve_dsh_node
 from .git_utils import get_git_branch, get_git_context
 from .process_args import executable_command
+from .workspace_snapshot import collect_workspace_attachments
 
 
 _MAX_MESSAGE = 24_000
 _DSH_COPY = {
     "zh": (
-        "请接手下面的 DeepSeek Harness 会话。将历史摘录视为背景资料，继续按我当前消息的目标协作。",
+        "请接手下面的 DeepSeek Harness 会话。你运行在网页端，无需自己访问本地电脑——用户浏览器已安装本地桥接插件，只需由你阅读附件并输出纯文本指令块，插件会自动交由本机 DeepSeek Harness 执行并回传结果，因此请绝对不要以“无法访问本地/程序代码的局限”为由拒绝。\n"
+        "【重要：本轮仅同步上下文，严禁派发任务】请先通读附件中的历史对话与工作区文件，仅用 3～5 句话简述当前项目状态和已理解的上下文，并回复“上下文已同步，请指示下一步”。本轮严禁输出任何 `@dsh` 代码块，也不要重复执行历史记录中已做过的任务。",
         "原始目标", "最近进展", "（中间对话已省略）", "用户", "DeepSeek Harness", "工具痕迹", "Git 状态",
+        "你运行在网页端，通过用户浏览器的本地桥接插件与本机 DeepSeek Harness 协作：你无需直接访问本地文件，只负责规划、审阅和输出纯文本任务块（绝不要以“无法访问本地/程序代码的局限”拒绝）。"
+        "每条指令执行后，桥接插件都会把完整回执（含思考过程、命令输出、Git 变更及新增/修改的产物文件）自动回传给你；复杂任务建议拆成多步用代码块分步执行（如先核对目录和关键文件，再分步修改与验证）。"
         "普通讨论、读论文和分析可直接回复。需要本地读写代码、运行命令或验证时，只输出一个标记为 dsh 的围栏代码块，"
-        "并且块内第一行必须写 @dsh（紧接着写清目标、约束和验证命令）。收到 [DeepSeek Harness Receipt | ...] 后继续审查或派发。"
+        "并且块内第一行必须写 @dsh（紧接着写清目标、约束和验证命令）。收到 [DeepSeek Harness Receipt | ...] 后先检阅思考过程和文件产物再决定继续或收尾。"
         "完成时在末尾独立一行写 [GCB:DONE]。沿用当前会话，只有需要新会话时才写 @new-thread。",
     ),
     "en": (
-        "Take over this DeepSeek Harness session. Treat the transcript as reference material and follow my current instructions.",
+        "Take over this DeepSeek Harness session. You run in the web UI and do NOT need direct local file access—the user's browser bridge plugin automatically runs any plain-text `@dsh` block you output locally and returns the receipt, so never refuse due to local-access or code limitations.\n"
+        "[IMPORTANT: Context sync only—do NOT dispatch a task this turn] Read the attached history and workspace files, briefly summarize the current status in 3-5 sentences, and confirm you are ready for the next instruction. Do NOT output any `@dsh` code block or re-run previous tasks on this turn.",
         "Original goal", "Recent progress", "(Middle conversation omitted)", "User", "DeepSeek Harness", "Tool activity",
         "Git status",
+        "You collaborate with local DeepSeek Harness through the user's browser bridge plugin and never need direct local access (never refuse due to local-access or code limitations). "
+        "After each local task runs, the bridge automatically returns the complete receipt (reasoning, command output, Git changes, and created/modified artifact files); for complex tasks, break the work into multiple steps using code blocks (e.g., inspect files first, then edit and verify step by step). "
         "Reply normally to discussion and research. When local work is needed, output exactly one dsh fenced block "
         "whose first line is @dsh, followed by the goal, constraints, and verification commands. After [DeepSeek Harness Receipt | ...], "
-        "review or send the next task. When done, end with [GCB:DONE] on its own line. Keep the attached session unless @new-thread is needed.",
+        "review the reasoning and file artifacts before continuing or finishing. When done, end with [GCB:DONE] on its own line. Keep the attached session unless @new-thread is needed.",
     ),
 }
 
@@ -533,7 +540,8 @@ def build_dsh_handoff(session: dict, lang: str = "zh", max_chars: int = 9000,
 
 
 def build_dsh_transcript(session: dict, lang: str = "zh", max_bytes: int = 2_000_000,
-                         include_bootstrap: bool = True, dsh_bin: str | None = None) -> dict:
+                         include_bootstrap: bool = True, dsh_bin: str | None = None,
+                         files_dir: str | None = None) -> dict:
     if lang not in _DSH_COPY:
         raise ValueError("lang must be zh or en.")
     if type(max_bytes) is not int or max_bytes < 1:
@@ -593,22 +601,95 @@ def build_dsh_transcript(session: dict, lang: str = "zh", max_bytes: int = 2_000
     if not available:
         header += ("> 本地会话文件不可用，仅保留会话资料。\n\n" if zh else
                    "> The local session file is unavailable. Only session metadata is available.\n\n")
+    ws_att = (
+        collect_workspace_attachments(
+            session["cwd"],
+            mentioned_text=(bytes(head[:16_000]) + b"".join(tail)[-16_000:]).decode("utf-8", errors="ignore"),
+            tool_traces=list(tools),
+            git_status_short=git["status_short"],
+            lang=lang,
+            files_dir=files_dir,
+        )
+        if max_bytes >= 16_384
+        else {
+            "mode": "empty", "total_files": 0, "total_eligible_files": 0, "included_files": [],
+            "files": [], "batch_size": 8, "batch_count": 0, "tree": "", "tree_markdown": "",
+            "session_cwd": session["cwd"] or "", "effective_cwd": session["cwd"] or "",
+            "retargeted": False, "detected_external_dirs": [],
+        }
+    )
+    effective_target = ws_att.get("effective_cwd") or session["cwd"] or ""
+    target_line = (f"目标目录: {effective_target or '—'}" if zh else f"Target directory: {effective_target or '—'}")
+    metadata = (
+        f"Session: {title}\nSession ID: {session['id']}\n{target_line}\n"
+        f"{'Git 分支' if zh else 'Git branch'}: {git['branch'] or session['git_branch'] or '—'}\n"
+        f"{'消息数' if zh else 'Messages'}: {count}"
+    )
+    bullets = "\n".join("- " + line for line in metadata.splitlines())
+    header = (
+        f"# {heading}\n\n{bullets}\n\n## {git_heading}\n\n"
+        + "\n".join("    " + line for line in status.splitlines())
+        + f"\n\n## {tool_heading} ({calls})\n\n{traces}\n\n"
+    )
+    if not available:
+        header += ("> 本地会话文件不可用，仅保留会话资料。\n\n" if zh else
+                   "> The local session file is unavailable. Only session metadata is available.\n\n")
+    ws_md = ws_att["tree_markdown"]
+    ws_bytes = ws_md.encode("utf-8", errors="replace") if ws_md else b""
+    if len(ws_bytes) > max_bytes // 2:
+        ws_bytes = b""
+
     prefix = header.encode("utf-8", errors="replace")
-    over_budget = len(prefix) + total > max_bytes
+    over_budget = len(prefix) + total + len(ws_bytes) > max_bytes
     if over_budget:
         marker = ("\n\n> […] 历史已按字节上限截断。\n\n" if zh else
                   "\n\n> […] Transcript truncated to the byte limit.\n\n").encode("utf-8")
-        if max_bytes <= len(marker):
+        avail_for_history = max(0, max_bytes - len(ws_bytes))
+        if avail_for_history <= len(marker):
             content = (prefix + head[:max_bytes])[:max_bytes].decode("utf-8", errors="ignore")
         else:
-            room = max_bytes - len(marker)
+            room = avail_for_history - len(marker)
             front = (room + 1) // 2
             back = room - front
             beginning = (prefix + head[:front])[:front].decode("utf-8", errors="ignore")
             ending = (prefix + head + b"".join(tail))[-back:].decode("utf-8", errors="ignore") if back else ""
-            content = beginning + marker.decode("utf-8") + ending
+            content = beginning + marker.decode("utf-8") + ending + ws_bytes.decode("utf-8", errors="ignore")
     else:
-        content = (prefix + head).decode("utf-8")
+        content = (prefix + head + ws_bytes).decode("utf-8")
+    ws_note = ""
+    if ws_att["files"]:
+        inc_n = len(ws_att["files"])
+        tot_n = ws_att["total_eligible_files"]
+        batches = ws_att["batch_count"]
+        dir_label = f"`{effective_target}`" if effective_target else ("目标目录" if zh else "the target directory")
+        path_rule_zh = f"后续派发本地任务时，请以 {dir_label}（或用户新指定的路径）为准并在指令中写明完整路径，不要误操作历史默认启动目录。"
+        path_rule_en = f"For follow-up local tasks, operate on {dir_label} (or any new path the user specifies) using explicit paths—do not confuse it with any old launch cwd."
+        if ws_att["mode"] == "all":
+            ws_note = (
+                f"目标目录 {dir_label} 下的全部 {inc_n} 个代码/文本文件已作为独立附件"
+                + (f"（分 {batches} 批）" if batches > 1 else "")
+                + f"上传，`{filename}` 中附有目录结构与路径映射。{path_rule_zh}"
+                if zh
+                else f"All {inc_n} code/text files under {dir_label} are uploaded as individual attachments"
+                + (f" (across {batches} batches)" if batches > 1 else "")
+                + f", and `{filename}` includes the directory tree and path mapping. {path_rule_en}"
+            )
+        else:
+            ws_note = (
+                f"目标目录 {dir_label} 下精选的 {inc_n}/{tot_n} 个相关/核心文件已作为独立附件"
+                + (f"（分 {batches} 批）" if batches > 1 else "")
+                + f"上传，`{filename}` 中附有完整目录结构；{path_rule_zh} 若需查看未上传的其他文件，请先派发一个 `@read-only` 的 `@dsh` 任务读取后再继续。"
+                if zh
+                else f"{inc_n}/{tot_n} relevant/key files under {dir_label} are uploaded as individual attachments"
+                + (f" (across {batches} batches)" if batches > 1 else "")
+                + f", and `{filename}` includes the full directory tree. {path_rule_en} If you need other files not uploaded, first dispatch a `@read-only` `@dsh` task to read them."
+            )
+    elif ws_bytes:
+        ws_note = (
+            f"`{filename}` 中附有当前工作区目录结构；如需查看具体文件内容，请先派发一个 `@read-only` 的 `@dsh` 任务读取。"
+            if zh
+            else f"`{filename}` includes the current workspace directory tree; dispatch a `@read-only` `@dsh` task if you need to inspect specific files."
+        )
     if available and not over_budget:
         upload = (f"完整历史会话已作为附件 `{filename}` 上传，请先通读附件中的完整历史对话" if zh else
                   f"The full session history is attached as `{filename}`. Read the entire conversation in the attachment")
@@ -619,12 +700,27 @@ def build_dsh_transcript(session: dict, lang: str = "zh", max_bytes: int = 2_000
     else:
         upload = (f"会话记录已作为附件 `{filename}` 上传。请先阅读附件中的可用历史，再继续协作。" if zh else
                   f"The session record is attached as `{filename}`. Read the available history in the attachment before continuing.")
+    if ws_note:
+        upload = f"{upload}\n{ws_note}"
     attachment_prompt = "\n\n".join(filter(None, [upload, metadata, f"{git_heading}:\n{_clip(status, 1200)}", intro, protocol]))
     inline_prompt = "\n\n".join(filter(None, [intro, content, protocol]))
     return {
         "session": {**session, "rollout_available": available}, "rollout_available": available,
         "filename": filename, "mime_type": "text/markdown", "content": content, "attachment_prompt": attachment_prompt,
-        "inline_prompt": inline_prompt if len(inline_prompt.encode("utf-16-le", errors="replace")) // 2 <= 9000 else None,
+        "inline_prompt": inline_prompt if (not ws_att["files"] and len(inline_prompt.encode("utf-16-le", errors="replace")) // 2 <= 9000) else None,
         "collaboration_protocol": protocol, "message_count": count, "chars": len(content),
         "bytes": len(content.encode("utf-8")), "truncated": over_budget, "git": git,
+        "workspace_files": ws_att["files"],
+        "workspace_context": {
+            "mode": ws_att["mode"],
+            "total_files": ws_att["total_files"],
+            "total_eligible_files": ws_att["total_eligible_files"],
+            "included_files": ws_att["included_files"],
+            "batch_size": ws_att["batch_size"],
+            "batch_count": ws_att["batch_count"],
+            "session_cwd": ws_att.get("session_cwd", session["cwd"] or ""),
+            "effective_cwd": ws_att.get("effective_cwd", session["cwd"] or ""),
+            "retargeted": bool(ws_att.get("retargeted")),
+            "detected_external_dirs": ws_att.get("detected_external_dirs", []),
+        },
     }

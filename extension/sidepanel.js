@@ -171,6 +171,16 @@
     return Boolean(first && second && first.tabId === second.tabId && first.pageKey === second.pageKey);
   }
 
+  function isNewChatTransition(previous, next) {
+    if (!previous || !next || previous.tabId !== next.tabId) return false;
+    const prevKey = String(previous.pageKey || "");
+    const nextKey = String(next.pageKey || "");
+    if (!prevKey || !nextKey || prevKey === nextKey) return false;
+    const match = prevKey.match(/^([^/]+)((?:\/u\/\d+)?\/app)\/?$/);
+    if (!match) return false;
+    return nextKey.startsWith(match[1] + match[2] + "/");
+  }
+
   function sameBlock(first, second) {
     return sameTarget(first, second) && Boolean(first.blockId) && first.blockId === second.blockId;
   }
@@ -532,8 +542,10 @@
         busy = false;
         info.current_task = null;
       }
-      void finishTask({ ...data.task, task_id: data.task_id, status: data.status, receipt: data.receipt })
-        .catch(error => show(error.message, "error"));
+      void finishTask({
+        ...data.task, task_id: data.task_id, status: data.status, receipt: data.receipt,
+        artifacts_meta: data.artifacts_meta ?? data.task?.artifacts_meta ?? null,
+      }).catch(error => show(error.message, "error"));
     }
     render();
   }
@@ -624,13 +636,98 @@
     }
   }
 
-  async function fill(text, autoSend, target = null, requireEmpty = false) {
-    const result = await relay("FILL_PROMPT", { text, autoSend, requireEmpty }, target);
+  async function fill(text, autoSend, target = null, requireEmpty = false, extra = {}) {
+    const result = await relay("FILL_PROMPT", { text, autoSend, requireEmpty, ...extra }, target);
     if (result.reason === "draft_not_empty") {
       throw new Error("Gemini has an unsent draft. Review or send it before resuming automation.");
     }
     if (!result.ok || (autoSend && !result.sent)) throw new Error(result.reason || "Gemini did not confirm submission.");
     return result;
+  }
+
+  async function waitForGeminiReply(target, previousCount, isActive) {
+    const deadline = performance.now() + REPLY_TIMEOUT_MS;
+    let generating = false;
+    let liveTarget = target;
+    while (isActive() && performance.now() < deadline) {
+      const status = await relay("GET_PAGE_STATUS", {}, { tabId: liveTarget.tabId }).catch(() => ({ ok: false }));
+      if (!isActive()) return { ok: false, target: liveTarget };
+      const currentTarget = targetOf(status);
+      if (!status.ok) return { ok: false, target: liveTarget };
+      if (isNewChatTransition(liveTarget, currentTarget)) liveTarget = currentTarget;
+      else if (!sameTarget(currentTarget, liveTarget)) return { ok: false, target: liveTarget };
+      if (status.generating) generating = true;
+      else if (generating || (status.responseCount > previousCount && status.responseSettled)) {
+        return { ok: true, target: liveTarget };
+      }
+      await new Promise(resolve => setTimeout(resolve, 350));
+    }
+    return { ok: false, target: liveTarget };
+  }
+
+  async function attachTaskArtifacts(task, target, isActive = () => true) {
+    if (!task?.task_id || !task?.artifacts_meta || !target) return { attached: false, fileCount: 0, batches: 0, target };
+    try {
+      const artifacts = await api("/api/tasks/" + encodeURIComponent(task.task_id) + "/artifacts");
+      if (!isActive()) return { attached: false, fileCount: 0, batches: 0, target };
+      const rawFiles = Array.isArray(artifacts?.files) ? artifacts.files : [];
+      const uploadList = rawFiles.length
+        ? rawFiles.map(item => ({
+            filename: item.filename, mimeType: item.mime_type || "text/plain", content: item.content,
+          }))
+        : (artifacts?.content && artifacts?.filename
+            ? [{ filename: artifacts.filename, mimeType: artifacts.mime_type || "text/markdown", content: artifacts.content }]
+            : []);
+      if (!uploadList.length) return { attached: false, fileCount: 0, batches: 0, target };
+
+      const batchSize = Math.max(1, Math.min(8, Number(artifacts?.batch_size) || 8));
+      const batches = [];
+      for (let i = 0; i < uploadList.length; i += batchSize) {
+        batches.push(uploadList.slice(i, i + batchSize));
+      }
+
+      let liveTarget = target;
+      if (batches.length > 1) {
+        for (let i = 0; i < batches.length - 1; i += 1) {
+          if (!isActive()) return { attached: false, fileCount: 0, batches: batches.length, target: liveTarget };
+          const status = await relay("GET_PAGE_STATUS", {}, liveTarget).catch(() => ({ ok: false }));
+          const prevCount = status.ok ? status.responseCount : 0;
+          const batch = batches[i];
+          show("正在分批回传产物文件（第 " + (i + 1) + "/" + batches.length + " 批，共 " + batch.length + " 个）…");
+          const batchPrompt = "本轮新增/修改的文件超出单次上传数量限制，这是第 " + (i + 1) + "/" + batches.length +
+            " 批产物文件（" + batch.length + " 个）。请先审阅这部分，如果没问题简单回复“已审阅第 " +
+            (i + 1) + "/" + batches.length + " 批”即可，等后续批次与完整执行回执发完后再统一验收或派发下一步。";
+          const res = await relay("ATTACH_FILE", {
+            files: batch, promptText: batchPrompt, autoSend: true,
+          }, liveTarget);
+          if (!isActive()) return { attached: false, fileCount: 0, batches: batches.length, target: liveTarget };
+          if (!res?.ok || !res?.attached || !res?.sent) {
+            log("第 " + (i + 1) + "/" + batches.length + " 批产物文件自动发送未获确认，将直接发送执行回执。", "error");
+            return { attached: false, fileCount: 0, batches: batches.length, target: liveTarget };
+          }
+          liveTarget = { tabId: liveTarget.tabId, pageKey: res.pageKey || liveTarget.pageKey };
+          log("已发送第 " + (i + 1) + "/" + batches.length + " 批产物文件，等待 Gemini 审阅回复…", "success");
+          const waitRes = await waitForGeminiReply(liveTarget, prevCount, isActive);
+          liveTarget = waitRes.target || liveTarget;
+          if (!waitRes.ok || !isActive()) {
+            log("等待 Gemini 回复本批产物审阅超时或已中止。", "error");
+            return { attached: false, fileCount: 0, batches: batches.length, target: liveTarget };
+          }
+        }
+      }
+
+      const finalBatch = batches[batches.length - 1];
+      const result = await relay("ATTACH_FILE", { files: finalBatch }, liveTarget);
+      if (result?.ok && result?.attached) {
+        log("已自动挂载 " + uploadList.length + " 个新增/修改产物文件" +
+          (batches.length > 1 ? "（共分 " + batches.length + " 批）" : "") + "供 Gemini 检阅。", "success");
+        return { attached: true, fileCount: uploadList.length, batches: batches.length, target: liveTarget };
+      }
+      log("产物附件未能自动挂载，将继续发送回执文本。");
+    } catch (error) {
+      log("产物附件获取/挂载失败（继续发送回执文本）：" + error.message, "error");
+    }
+    return { attached: false, fileCount: 0, batches: 0, target };
   }
 
   async function finishTask(task) {
@@ -660,16 +757,22 @@
       const replyTarget = current.target || (mode === "semi" ? targetOf(await refreshPage()) : null);
       if (!replyTarget || !task.receipt) throw new Error("A Gemini conversation or receipt is unavailable.");
       if (mode === "full" && (!automating || !sameTarget(autoTarget, replyTarget))) return;
-      const result = await fill(task.receipt, true, replyTarget, true);
+      const artRes = await attachTaskArtifacts(task, replyTarget, () => current.epoch === autoEpoch);
+      if (current.epoch !== autoEpoch) return;
+      const sendTarget = artRes.target || replyTarget;
+      const sendTiming = artRes.attached ? { sendReadyTimeoutMs: 20000, sendConfirmMs: 20000 } : {};
+      const result = await fill(task.receipt, true, sendTarget, true, sendTiming);
       if (current.epoch !== autoEpoch) return;
       if (mode === "full") {
-        autoTarget = { tabId: replyTarget.tabId, pageKey: result.pageKey || replyTarget.pageKey };
+        autoTarget = { tabId: sendTarget.tabId, pageKey: result.pageKey || sendTarget.pageKey };
         turns += 1;
         if (turns >= maxTurns) pause("Full-Auto stopped at the " + maxTurns + "-turn limit.");
-        else show("Receipt sent to Gemini. Waiting for its next reply.");
+        else show(artRes.attached ? "Receipt and " + artRes.fileCount + " artifact file(s) sent to Gemini. Waiting for review." : "Receipt sent to Gemini. Waiting for its next reply.");
       } else {
-        show("回执已自动发送给 Gemini，等待 Gemini 回复任务完成状态。");
-        log("回执已自动发送给 Gemini。", "success");
+        show(artRes.attached
+          ? "回执与 " + artRes.fileCount + " 个变更产物文件" + (artRes.batches > 1 ? "（分 " + artRes.batches + " 批）" : "") + "已自动发送给 Gemini，等待 Gemini 检阅并回复。"
+          : "回执已自动发送给 Gemini，等待 Gemini 回复任务完成状态。");
+        log(artRes.attached ? "回执与产物文件已自动发送给 Gemini。" : "回执已自动发送给 Gemini。", "success");
       }
     } catch (error) {
       if (current.epoch === autoEpoch) {
@@ -936,8 +1039,50 @@
     }
   }
 
-  function sessionExport(job, format) {
-    return api("/api/sessions/" + encodeURIComponent(job.id) + "/" + format + "?lang=" + job.lang);
+  function sessionExport(job, format, filesDir = "") {
+    let url = "/api/sessions/" + encodeURIComponent(job.id) + "/" + format + "?lang=" + job.lang;
+    if (format === "transcript" && filesDir) {
+      url += "&files_dir=" + encodeURIComponent(filesDir);
+    }
+    return api(url);
+  }
+
+  let pendingHandoffConfirm = null;
+
+  function updateHandoffDirBadge() {
+    const badge = byId("handoff-dir-badge");
+    if (!badge) return;
+    const val = byId("handoff-files-dir")?.value.trim() || "";
+    badge.textContent = val ? ("已指定：" + val) : "默认自动识别";
+  }
+
+  function hideHandoffDirConfirm() {
+    pendingHandoffConfirm = null;
+    const modal = byId("handoff-dir-modal");
+    if (modal && modal.open && typeof modal.close === "function") modal.close();
+  }
+
+  function showHandoffDirConfirm(pending) {
+    pendingHandoffConfirm = pending;
+    const input = byId("handoff-files-dir");
+    if (input && pending.detectedDir !== undefined) input.value = pending.detectedDir;
+    const text = byId("handoff-dir-confirm-text");
+    if (text) {
+      if (pending.manualOpen) {
+        text.textContent = "可手动输入或选择要随历史会话上传的本地目录（原工作区：" + (pending.sessionCwd || "—") + "）。留空则自动识别：";
+      } else {
+        const n = pending.fileCount;
+        const b = pending.batchCount;
+        text.textContent = "检测到会话可能操作了外部目录 " + pending.detectedDir +
+          "（共 " + n + " 个文件" + (b > 1 ? "，分 " + b + " 批" : "") +
+          "；原会话工作区：" + (pending.sessionCwd || "—") + "）。请确认或手动修改下方路径后继续：";
+      }
+    }
+    const modal = byId("handoff-dir-modal");
+    if (modal && typeof modal.showModal === "function") {
+      if (!modal.open) modal.showModal();
+    }
+    if (!pending.manualOpen) show("检测到外部目标目录，请在弹窗中确认附件目录路径。");
   }
 
   function exportNote(data) {
@@ -946,25 +1091,85 @@
     return "";
   }
 
-  async function injectHandoff(target = null) {
+  async function injectHandoff(target = null, overrideFilesDir = undefined) {
+    hideHandoffDirConfirm();
     return withHandoff(async (job, current) => {
       const mode = byId("handoff-mode").value;
       job.target ||= targetOf(await refreshPage());
       if (!current()) return;
       show("正在读取历史会话…");
       const summary = mode === "summary";
-      const data = await sessionExport(job, summary ? "handoff" : "transcript");
+      const manualDir = byId("handoff-files-dir")?.value.trim() || "";
+      const requestedDir = overrideFilesDir !== undefined ? overrideFilesDir : manualDir;
+      const data = await sessionExport(job, summary ? "handoff" : "transcript", summary ? "" : requestedDir);
       if (!current()) return;
       transcriptFallback = null;
       render();
+      if (!summary && overrideFilesDir === undefined && !manualDir && data.workspace_context?.retargeted) {
+        showHandoffDirConfirm({
+          target: job.target,
+          detectedDir: data.workspace_context.effective_cwd || "",
+          sessionCwd: data.workspace_context.session_cwd || info.cwd || "",
+          fileCount: (data.workspace_files || []).length,
+          batchCount: data.workspace_context.batch_count || 1,
+        });
+        return;
+      }
       if (summary || (mode !== "file" && data.inline_prompt)) {
         await fillOrCopy(summary ? data.handoff_prompt : data.inline_prompt, job.target, current,
           "请检查交接内容后手动发送。" + (summary ? "" : exportNote(data)));
         return;
       }
-      const result = job.target ? await relay("ATTACH_FILE", {
-        filename: data.filename, mimeType: data.mime_type, content: data.content, promptText: data.attachment_prompt,
-      }, job.target).catch(error => ({ ok: false, reason: error.message })) : {};
+      const wsFiles = Array.isArray(data.workspace_files) ? data.workspace_files : [];
+      const batchSize = Math.max(1, Math.min(8, Number(data.workspace_context?.batch_size) || 8));
+      const transcriptFile = { filename: data.filename, mimeType: data.mime_type, content: data.content };
+      const toUploadItem = item => ({
+        filename: item.filename, mimeType: item.mime_type || "text/plain", content: item.content,
+      });
+      const batches = [];
+      for (let index = 0; index < wsFiles.length; index += batchSize) {
+        batches.push(wsFiles.slice(index, index + batchSize).map(toUploadItem));
+      }
+      if (!batches.length) batches.push([]);
+
+      let result = {};
+      if (job.target && batches.length > 1) {
+        const zh = job.lang !== "en";
+        for (let index = 0; index < batches.length - 1; index += 1) {
+          const batch = batches[index];
+          const status = await transcriptPageStatus(job);
+          if (!current()) return;
+          if (status.generating) throw new Error("Gemini 正在回复，请等待结束后再分批上传。");
+          show("正在分批上传工作区文件（第 " + (index + 1) + "/" + batches.length + " 批，共 " + batch.length + " 个文件）…");
+          const batchPrompt = zh
+            ? ("工作区代码/文本文件第 " + (index + 1) + "/" + batches.length + " 批（" + batch.length + " 个独立附件）。请仅回复“已收到第 " + (index + 1) + "/" + batches.length + " 批”，等最后一批与完整会话历史发完后再开始分析。")
+            : ("Workspace files batch " + (index + 1) + "/" + batches.length + " (" + batch.length + ' individual attachments). Reply only "Received batch ' + (index + 1) + "/" + batches.length + '" and wait for the final batch with the session history.');
+          const batchRes = await relay("ATTACH_FILE", {
+            files: batch, promptText: batchPrompt, autoSend: true,
+          }, job.target).catch(error => ({ ok: false, reason: error.message }));
+          if (!current()) return;
+          if (!batchRes.ok || !batchRes.attached || !batchRes.sent) {
+            const detail = batchRes.fillReason || batchRes.reason
+              || (!batchRes.attached ? "未能把本批文件挂载到 Gemini 输入框" : "文件仍在上传中或发送按钮未就绪");
+            throw new Error("第 " + (index + 1) + "/" + batches.length + " 批上传未获确认（" + detail + "），已停止后续批次。");
+          }
+          job.target = { tabId: job.target.tabId, pageKey: batchRes.pageKey || job.target.pageKey };
+          show("已发送第 " + (index + 1) + "/" + batches.length + " 批工作区文件，等待 Gemini 确认…");
+          await waitForTranscriptReply(job, current, status.responseCount);
+          if (!current()) return;
+        }
+      }
+
+      const finalFiles = [...batches[batches.length - 1], transcriptFile];
+      if (job.target) {
+        if (wsFiles.length) {
+          show("正在挂载" + (batches.length > 1 ? "最后一批工作区文件与" : "工作区独立文件与") + "会话历史附件…");
+        }
+        result = await relay("ATTACH_FILE", {
+          filename: data.filename, mimeType: data.mime_type, content: data.content,
+          files: finalFiles, promptText: data.attachment_prompt,
+        }, job.target).catch(error => ({ ok: false, reason: error.message }));
+      }
       if (!current()) return;
       if (!result.ok || !result.attached) {
         transcriptFallback = {
@@ -973,8 +1178,12 @@
         };
         render();
       }
-      const message = (result.ok && result.attached ? "Markdown 附件已挂载。请检查附件和提示词后手动发送。" :
-        "附件挂载未获确认。请下载后拖入 Gemini，或选择多轮分段发送。") + exportNote(data);
+      const wsSummary = wsFiles.length
+        ? ("（含 " + wsFiles.length + " 个独立工作区文件" + (batches.length > 1 ? "，已分 " + batches.length + " 批上传" : "") + "）")
+        : "";
+      const message = (result.ok && result.attached
+        ? "Markdown 历史与工作区附件已挂载" + wsSummary + "。请检查附件和提示词后手动发送。"
+        : "附件挂载未获确认。请下载后拖入 Gemini，或选择多轮分段发送。") + exportNote(data);
       if (result.filled) show(message);
       else await fillOrCopy(data.attachment_prompt, job.target, current, message);
     }, target);
@@ -1002,12 +1211,16 @@
     let timer;
     try {
       const status = await Promise.race([
-        relay("GET_PAGE_STATUS", {}, job.target),
+        relay("GET_PAGE_STATUS", {}, { tabId: job.target.tabId }),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error("等待 Gemini 页面状态超时。")), 5000);
         }),
       ]);
-      if (!status.ok || !sameTarget(targetOf(status), job.target) || !status.hasInput) {
+      const liveTarget = targetOf(status);
+      if (status.ok && isNewChatTransition(job.target, liveTarget)) {
+        job.target = liveTarget;
+      }
+      if (!status.ok || !sameTarget(liveTarget, job.target) || !status.hasInput) {
         throw new Error(status.reason || "Gemini 对话已更改或输入框不可用。");
       }
       return status;
@@ -1216,8 +1429,14 @@
 
   async function useReceipt(task, send) {
     if (!task?.receipt) return;
-    await fill(task.receipt, send, targetOf(task.source));
-    show(send ? "Receipt sent to Gemini." : "Receipt filled in Gemini.");
+    const target = targetOf(task.source) || targetOf(await refreshPage());
+    const artRes = await attachTaskArtifacts(task, target);
+    const sendTarget = artRes.target || target;
+    const sendTiming = (send && artRes.attached) ? { sendReadyTimeoutMs: 20000, sendConfirmMs: 20000 } : {};
+    await fill(task.receipt, send, sendTarget, false, sendTiming);
+    show(send
+      ? (artRes.attached ? "Receipt and " + artRes.fileCount + " artifact file(s) sent to Gemini." : "Receipt sent to Gemini.")
+      : (artRes.attached ? "Receipt and " + artRes.fileCount + " artifact file(s) filled in Gemini." : "Receipt filled in Gemini."));
   }
 
   function collapseDiff() {
@@ -1387,6 +1606,71 @@
   listen("disconnect", disconnect);
   listen("switch-session", () => openSessions(true));
   listen("inject-handoff", () => injectHandoff());
+  if (byId("open-handoff-dir-modal")) {
+    listen("open-handoff-dir-modal", () => {
+      showHandoffDirConfirm({
+        manualOpen: true,
+        target: null,
+        detectedDir: byId("handoff-files-dir")?.value.trim() || info.cwd || "",
+        sessionCwd: info.cwd || "",
+        fileCount: 0,
+        batchCount: 0,
+      });
+    });
+  }
+  if (byId("pick-handoff-dir")) {
+    listen("pick-handoff-dir", async () => {
+      if (transport !== "connected" || busy || run || switchingSession || handoffRun) return;
+      const initial = byId("handoff-files-dir")?.value.trim() || info.cwd || "";
+      const result = await api("/api/workspace/pick", "POST", initial ? { initial_dir: initial } : {});
+      if (result.cancelled || !result.path) return;
+      byId("handoff-files-dir").value = result.path;
+      updateHandoffDirBadge();
+      show("已选择附件目录：" + result.path);
+    });
+  }
+  if (byId("handoff-confirm-detected")) {
+    listen("handoff-confirm-detected", async () => {
+      const pending = pendingHandoffConfirm;
+      const chosen = byId("handoff-files-dir")?.value.trim() || pending?.detectedDir || "";
+      updateHandoffDirBadge();
+      hideHandoffDirConfirm();
+      if (pending?.manualOpen) {
+        show(chosen ? ("已设置附件目录：" + chosen) : "已恢复默认自动识别附件目录。");
+        return;
+      }
+      if (pending) await injectHandoff(pending.target, chosen);
+    });
+  }
+  if (byId("handoff-confirm-cwd")) {
+    listen("handoff-confirm-cwd", async () => {
+      const pending = pendingHandoffConfirm;
+      const cwd = pending?.sessionCwd || info.cwd || "";
+      if (byId("handoff-files-dir")) byId("handoff-files-dir").value = cwd;
+      updateHandoffDirBadge();
+      hideHandoffDirConfirm();
+      if (pending && !pending.manualOpen) await injectHandoff(pending.target, cwd);
+      else show("已切回原工作区：" + cwd);
+    });
+  }
+  if (byId("handoff-confirm-none")) {
+    listen("handoff-confirm-none", async () => {
+      const pending = pendingHandoffConfirm;
+      hideHandoffDirConfirm();
+      if (pending && !pending.manualOpen) await injectHandoff(pending.target, "__none__");
+      else {
+        if (byId("handoff-files-dir")) byId("handoff-files-dir").value = "__none__";
+        updateHandoffDirBadge();
+        show("已设为仅传历史 .md。");
+      }
+    });
+  }
+  if (byId("handoff-confirm-cancel")) {
+    listen("handoff-confirm-cancel", () => {
+      hideHandoffDirConfirm();
+      show("已取消。");
+    });
+  }
   listen("download-transcript", downloadTranscript);
   listen("send-transcript-chunks", sendTranscriptChunks);
   byId("handoff-lang").addEventListener("change", () => {

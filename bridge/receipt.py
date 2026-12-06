@@ -5,12 +5,14 @@ import textwrap
 
 MIN_RECEIPT_CHARS = 800
 RECEIPT_REMINDER = (
-    "[Bridge Reminder] 请简述本次结果；若需继续本地执行，请仅输出一个首行为 @codex 的 ```codex 块；"
-    "若已完成，请在末尾独立一行写 [GCB:DONE]。"
+    "[Bridge Reminder] 请先检阅以上思考过程、修改/创建的文件产物与验证结果（如附带 artifacts 附件请一并审阅）；"
+    "若发现问题或需继续本地执行，请仅输出一个首行为 @codex 的 ```codex 块；"
+    "若确认产物无误且任务已完成，请在末尾独立一行写 [GCB:DONE]。"
 )
 DSH_RECEIPT_REMINDER = (
-    "[Bridge Reminder] 请简述本次结果；若需继续本地执行，请仅输出一个首行为 @dsh 的 ```dsh 块；"
-    "若已完成，请在末尾独立一行写 [GCB:DONE]。"
+    "[Bridge Reminder] 请先检阅以上思考过程、修改/创建的文件产物与验证结果（如附带 artifacts 附件请一并审阅）；"
+    "若发现问题或需继续本地执行，请仅输出一个首行为 @dsh 的 ```dsh 块；"
+    "若确认产物无误且任务已完成，请在末尾独立一行写 [GCB:DONE]。"
 )
 
 
@@ -35,10 +37,37 @@ def _tail(text: str, limit: int) -> str:
     return marker + "".join(reversed(kept))
 
 
+def _format_reasoning(reasoning: list[str] | str | None, limit: int = 1200) -> str:
+    if not reasoning:
+        return ""
+    if isinstance(reasoning, str):
+        items = [reasoning.strip()] if reasoning.strip() else []
+    else:
+        items = [str(item).strip() for item in reasoning if isinstance(item, str) and item.strip()]
+    if not items:
+        return ""
+    text = "\n\n".join(items)
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 24)].rstrip() + "\n[reasoning truncated]"
+
+
+def _format_file_changes(file_changes: dict[str, list[str]] | None) -> str:
+    if not isinstance(file_changes, dict):
+        return ""
+    lines: list[str] = []
+    for prefix, key in (("[Created] ", "created"), ("[Modified] ", "modified"), ("[Deleted] ", "deleted")):
+        for rel in file_changes.get(key) or ():
+            lines.append(f"{prefix}{rel}")
+    return "\n".join(lines)
+
+
 def format_receipt(status: str, duration: float, exit_code: int, thread_id: str | None = None,
                    summary: str = "", commands: list[dict] | None = None,
                    git_changes: dict | None = None, stderr: str = "", max_chars: int = 6000,
-                   *, backend: str = "codex") -> str:
+                   *, backend: str = "codex", reasoning: list[str] | str | None = None,
+                   file_changes: dict[str, list[str]] | None = None,
+                   artifacts_filename: str | None = None, artifacts_inline: str = "") -> str:
     if max_chars < MIN_RECEIPT_CHARS:
         raise ValueError(f"max_chars must be at least {MIN_RECEIPT_CHARS}")
 
@@ -62,6 +91,15 @@ def format_receipt(status: str, duration: float, exit_code: int, thread_id: str 
         command_lines.append(f"[exit_code: {code if code is not None else '-'}] {text}")
     commands_omitted = len(commands) > len(command_lines)
 
+    reasoning_text = _format_reasoning(reasoning)
+    files_text = _format_file_changes(file_changes)
+    artifacts_note = (
+        f"完整新建/修改文件内容已打包为附件 `{artifacts_filename}`（如已随回执挂载，请直接打开检阅）。"
+        if artifacts_filename
+        else ""
+    )
+    artifacts_preview = (artifacts_inline or "").strip()
+
     git_changes = git_changes or {}
     git_status = git_changes.get("status_short", "")
     git_stat = git_changes.get("diff_stat", "")
@@ -69,6 +107,17 @@ def format_receipt(status: str, duration: float, exit_code: int, thread_id: str 
 
     def render() -> str:
         sections = [header, "### Summary\n\n" + summary]
+        if reasoning_text:
+            sections.append("### Reasoning\n\n" + reasoning_text)
+        if files_text or artifacts_note or artifacts_preview:
+            file_parts = []
+            if files_text:
+                file_parts.append(_code(files_text))
+            if artifacts_note:
+                file_parts.append(artifacts_note)
+            if artifacts_preview:
+                file_parts.append("Artifact preview\n\n" + _code(artifacts_preview))
+            sections.append("### Files Changed & Created\n\n" + "\n\n".join(file_parts))
         if command_lines or commands_omitted:
             lines = command_lines + (["[commands truncated]"] if commands_omitted else [])
             sections.append("### Commands Run\n\n" + _code("\n".join(lines)))
@@ -84,6 +133,9 @@ def format_receipt(status: str, duration: float, exit_code: int, thread_id: str 
 
     diagnostics = _tail(diagnostics, 1600)
     receipt = render()
+    if len(receipt) > max_chars and artifacts_preview:
+        artifacts_preview = ""
+        receipt = render()
     if len(receipt) > max_chars and preview:
         original = preview
         marker = "[diff preview truncated]"
@@ -99,6 +151,13 @@ def format_receipt(status: str, duration: float, exit_code: int, thread_id: str 
             preview = "".join(excerpt) + marker
         receipt = render()
 
+    if len(receipt) > max_chars and reasoning_text:
+        reasoning_text = _format_reasoning(reasoning_text, min(400, max_chars // 6))
+        receipt = render()
+        if len(receipt) > max_chars:
+            reasoning_text = ""
+            receipt = render()
+
     while len(receipt) > max_chars and command_lines:
         command_lines.pop()
         commands_omitted = True
@@ -107,6 +166,7 @@ def format_receipt(status: str, duration: float, exit_code: int, thread_id: str 
     if len(receipt) > max_chars:
         git_status = _tail(git_status, max_chars // 10)
         git_stat = _tail(git_stat, max_chars // 10)
+        files_text = _tail(files_text, max_chars // 8) if files_text else ""
         diagnostics = _tail(diagnostics, max_chars // 5)
         receipt = render()
 

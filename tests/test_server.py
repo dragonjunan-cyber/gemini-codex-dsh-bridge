@@ -53,7 +53,7 @@ class ServerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.cwd = directory.name
+        self.cwd = str(Path(directory.name).resolve())
         self.runners = []
 
         def runner_factory(**options):

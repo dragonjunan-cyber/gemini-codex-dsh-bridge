@@ -197,9 +197,14 @@
     });
   }
 
+  function isNewChatPath(key) {
+    if (!key || !key.startsWith(instance)) return false;
+    return /^(?:\/u\/\d+)?\/app\/?$/.test(key.slice(instance.length));
+  }
+
   function forwardedToNewChat(attempt) {
     const editor = inputBox();
-    if (!attempt || attempt.from !== instance + "/app" || pageKey() === attempt.from ||
+    if (!attempt || !isNewChatPath(attempt.from) || pageKey() === attempt.from ||
         performance.now() > attempt.expires || !editor || textIn(editor).trim()) return false;
     const matches = matchingUserMessages(attempt.text);
     return matches.at(-1) === true && matches.filter(Boolean).length > attempt.previousMatches;
@@ -295,12 +300,12 @@
     }
   }
 
-  function noteSend(text) {
+  function noteSend(text, confirmMs = SEND_CONFIRM_MS) {
     const message = normalizedText(text || "");
     if (!message) return null;
     pendingSend = {
       from: pageKey(), text: message, previousMatches: matchingUserMessages(message).filter(Boolean).length,
-      expires: performance.now() + SEND_CONFIRM_MS,
+      expires: performance.now() + Math.max(SEND_CONFIRM_MS, Number(confirmMs) || SEND_CONFIRM_MS),
     };
     if (latestNode) preexisting.add(latestNode);
     armed = true;
@@ -330,25 +335,38 @@
   }
 
   function hasAttachmentName(input, filename) {
-    return textIn(input)?.includes(filename) || attachmentArea(input).innerText?.includes(filename);
+    const hay = (textIn(input) || "") + "\n" + (attachmentArea(input).innerText || "");
+    if (!hay.trim() || !filename) return false;
+    if (hay.includes(filename)) return true;
+    const prefix = filename.length >= 12 ? filename.slice(0, 12) : "";
+    return Boolean(prefix && hay.includes(prefix));
   }
 
-  async function attachFile({ filename, mimeType, content, promptText, expectedPageKey }) {
+  async function attachFile({ files, filename, mimeType, content, promptText, autoSend = false, expectedPageKey }) {
     const startPage = pageKey();
     if (expectedPageKey && expectedPageKey !== startPage) {
       return { ok: false, reason: "The Gemini conversation changed.", pageKey: startPage };
     }
     const input = inputBox();
     if (!input) return { ok: false, reason: "Gemini input box not found.", pageKey: startPage };
-    if (typeof content !== "string" || typeof filename !== "string" || !filename.trim()) {
+    const rawList = Array.isArray(files) && files.length
+      ? files
+      : [{ filename, mimeType, content }];
+    const fileList = rawList.filter(item =>
+      item && typeof item.content === "string" && typeof item.filename === "string" && item.filename.trim()
+    );
+    if (!fileList.length) {
       return { ok: false, reason: "A filename and text content are required.", pageKey: startPage };
     }
 
     const operation = ++fillEpoch;
     const current = () => operation === fillEpoch && pageKey() === startPage;
-    const result = { ok: true, attached: false, method: null, filled: false, fillReason: null, pageKey: startPage };
+    const result = {
+      ok: true, attached: false, attachedCount: 0, method: null, filled: false, sent: false,
+      fillReason: null, pageKey: startPage,
+    };
     const baseline = attachmentCount(input);
-    const hadFilename = hasAttachmentName(input, filename);
+    const hadNames = new Set(fileList.map(f => f.filename).filter(name => hasAttachmentName(input, name)));
     const attempts = {
       fileInput(editor, transfer) {
         const control = first("fileInput", attachmentArea(editor)) || first("fileInput");
@@ -374,24 +392,36 @@
         return true;
       },
     };
+    const maxPolls = fileList.length > 1 ? 14 : 6;
     for (const [method, attempt] of Object.entries(attempts)) {
       if (!current()) break;
       const editor = inputBox();
       if (!editor) break;
       try {
         const transfer = new DataTransfer();
-        transfer.items.add(new File([content], filename, { type: mimeType || "text/markdown" }));
+        for (const item of fileList) {
+          transfer.items.add(new File([item.content], item.filename, { type: item.mimeType || "text/markdown" }));
+        }
         if (!attempt(editor, transfer)) continue;
       } catch {
         continue; // Some Gemini variants reject synthetic file events.
       }
-      for (let poll = 0; poll < 6 && current(); poll += 1) {
-        await sleep(100);
+      for (let poll = 0; poll < maxPolls && current(); poll += 1) {
+        await sleep(120);
         if (!current()) break;
         const liveInput = inputBox();
-        if (liveInput && (attachmentCount(liveInput) > baseline ||
-            (!hadFilename && hasAttachmentName(liveInput, filename)))) {
+        if (!liveInput) continue;
+        const delta = attachmentCount(liveInput) - baseline;
+        const nameSeen = fileList.some(f => !hadNames.has(f.filename) && hasAttachmentName(liveInput, f.filename));
+        if (delta >= fileList.length || (fileList.length === 1 && (delta > 0 || nameSeen))) {
           result.attached = true;
+          result.attachedCount = Math.max(delta, fileList.length);
+          result.method = method;
+          break;
+        }
+        if (poll === maxPolls - 1 && (delta > 0 || nameSeen)) {
+          result.attached = true;
+          result.attachedCount = Math.max(delta, 1);
           result.method = method;
           break;
         }
@@ -400,9 +430,17 @@
     }
     if (!current()) return { ...result, ok: false, reason: "Attachment was interrupted." };
     if (promptText) {
-      const filled = await fillPrompt({ text: promptText, autoSend: false, expectedPageKey: startPage });
+      const filled = await fillPrompt({
+        text: promptText,
+        autoSend: Boolean(autoSend),
+        expectedPageKey: startPage,
+        sendReadyTimeoutMs: autoSend ? 20000 : 2000,
+        sendConfirmMs: autoSend ? 20000 : SEND_CONFIRM_MS,
+      });
       result.filled = filled.filled;
+      result.sent = Boolean(filled.sent);
       result.fillReason = filled.reason;
+      result.pageKey = filled.pageKey || startPage;
     }
     return result;
   }
@@ -493,7 +531,7 @@
     input.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  async function fillPrompt({ text, autoSend, requireEmpty, expectedPageKey }) {
+  async function fillPrompt({ text, autoSend, requireEmpty, expectedPageKey, sendReadyTimeoutMs = 2000, sendConfirmMs = SEND_CONFIRM_MS }) {
     const operation = ++fillEpoch;
     const startPage = pageKey();
     if (expectedPageKey && startPage !== expectedPageKey) {
@@ -541,11 +579,11 @@
     const draft = textIn(afterRetry).trim();
 
     let button;
-    const deadline = performance.now() + 2000;
+    const deadline = performance.now() + Math.max(2000, Number(sendReadyTimeoutMs) || 2000);
     do {
       button = first("sendButton", document, availableButton);
       if (button) break;
-      await sleep(50);
+      await sleep(100);
     } while (performance.now() < deadline && operation === fillEpoch && pageKey() === startPage);
     if (operation !== fillEpoch || pageKey() !== startPage || busy()) {
       return { ok: false, filled: true, sent: false, reason: "Sending was interrupted. Review the Gemini draft." };
@@ -554,7 +592,7 @@
     if (!editor || !draft || textIn(editor).trim() !== draft) {
       return { ok: false, filled: true, sent: false, reason: "Gemini's draft changed before sending." };
     }
-    const attempt = noteSend(draft);
+    const attempt = noteSend(draft, sendConfirmMs);
     const initialResponseCount = responses().length;
     function triggerSubmit(targetEditor, targetButton) {
       if (targetButton && availableButton(targetButton)) {

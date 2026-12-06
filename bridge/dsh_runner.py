@@ -108,7 +108,10 @@ class _DshEventStream:
         elif kind == "thinking":
             text = event.get("text")
             if isinstance(text, str) and text.strip():
-                preview = text.strip().splitlines()[0][:200]
+                thought = text.strip()
+                if len(self.result.reasoning) < 20 and (not self.result.reasoning or self.result.reasoning[-1] != thought[:800]):
+                    self.result.reasoning.append(thought[:800])
+                preview = thought.splitlines()[0][:200]
                 self.emit("task_progress", {"type": "item.completed", "item_type": "reasoning", "message": preview})
         elif kind == "text":
             text = event.get("text")
@@ -119,7 +122,13 @@ class _DshEventStream:
         elif kind == "tool_call":
             call_id = str(event.get("callId") or "")
             tool = str(event.get("tool") or "tool")
-            summary = _summarize_tool_call(tool, event.get("input"))
+            tool_input = event.get("input")
+            if isinstance(tool_input, dict) and any(k in tool.lower() for k in ("write", "edit", "patch", "create", "replace", "file")):
+                for key in ("path", "file_path", "file", "target_file"):
+                    val = tool_input.get(key)
+                    if isinstance(val, str) and val.strip() and val.strip() not in self.result.file_changes:
+                        self.result.file_changes.append(val.strip())
+            summary = _summarize_tool_call(tool, tool_input)
             entry = {"command": summary, "exit_code": None, "status": "running", "tool": tool}
             if call_id:
                 self._pending_calls[call_id] = entry

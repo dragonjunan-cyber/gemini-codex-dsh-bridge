@@ -35,7 +35,7 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="gcb-sessions-")
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.home = self.root / "Codex history #1"
         self.home.mkdir()
         self.cwd = self.root / "selected project"

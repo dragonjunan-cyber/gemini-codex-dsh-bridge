@@ -163,3 +163,16 @@ pre, .console { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; 
 .history-meta { color: var(--muted); font-size: 11px; }
 .history-summary { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
 @media (max-width: 390px) { main { padding: 11px; } .card:not(.output) { padding: 10px; } }
+.gcb-modal {
+  width: min(92vw, 420px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  padding: 16px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+}
+.gcb-modal::backdrop { background: rgba(6, 10, 15, 0.72); backdrop-filter: blur(2px); }
+.gcb-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.gcb-modal-head h2 { margin: 0; font-size: 15px; }
+.gcb-modal-actions { margin-top: 12px; flex-wrap: wrap; }

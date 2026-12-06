@@ -60,6 +60,10 @@
           </select>
         </label>
       </div>
+      <div class="actions" lang="zh" style="margin-top: 6px;">
+        <button id="open-handoff-dir-modal" type="button">指定附件目录…</button>
+        <span id="handoff-dir-badge" class="muted" style="font-size: 12px;">默认自动识别</span>
+      </div>
       <div id="handoff-fallback" class="handoff-fallback" lang="zh" hidden>
         <p id="handoff-fallback-status" class="muted" role="status" hidden></p>
         <div class="actions">
@@ -191,5 +195,22 @@
       </div>
     </section>
   </main>
+  <dialog id="handoff-dir-modal" class="gcb-modal" lang="zh" aria-labelledby="handoff-dir-modal-title">
+    <div class="gcb-modal-head">
+      <h2 id="handoff-dir-modal-title">确认工作区附件目录</h2>
+      <button id="handoff-confirm-cancel" type="button" aria-label="关闭">✕</button>
+    </div>
+    <p id="handoff-dir-confirm-text" class="muted" role="status"></p>
+    <div class="workspace-picker-row" style="margin: 10px 0;">
+      <label class="sr-only" for="handoff-files-dir">附件目录路径</label>
+      <input id="handoff-files-dir" type="text" placeholder="留空自动识别，或手动输入/选择目录路径" spellcheck="false">
+      <button id="pick-handoff-dir" type="button">选择文件夹…</button>
+    </div>
+    <div class="actions gcb-modal-actions">
+      <button id="handoff-confirm-detected" class="primary" type="button">确认并上传</button>
+      <button id="handoff-confirm-cwd" type="button">改用原工作区</button>
+      <button id="handoff-confirm-none" type="button">仅传历史 .md</button>
+    </div>
+  </dialog>
 </body>
 </html>

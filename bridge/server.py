@@ -171,6 +171,14 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self._with_git_info(self.state.info()))
         elif path == "/api/tasks":
             self._json(HTTPStatus.OK, self.state.tasks())
+        elif match := re.fullmatch(r"/api/tasks/([^/]+)/artifacts", path):
+            task = self.state.task(unquote(match[1]))
+            if task is None:
+                self._error(HTTPStatus.NOT_FOUND, "Task not found")
+            elif not task.get("artifacts"):
+                self._error(HTTPStatus.NOT_FOUND, "No artifacts for this task")
+            else:
+                self._json(HTTPStatus.OK, task["artifacts"])
         elif path.startswith("/api/tasks/"):
             task = self.state.task(path.removeprefix("/api/tasks/"))
             if task is None:
@@ -207,10 +215,12 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     include_bootstrap=_query_flag(query, "include_bootstrap", "1"),
                 )
             elif match := re.fullmatch(r"/api/sessions/([^/]+)/transcript", path):
+                raw_files_dir = query.get("files_dir", [""])[-1].strip() or None
                 result = self.state.session_transcript(
                     unquote(match[1]), lang=query.get("lang", ["zh"])[-1],
                     max_bytes=_bounded_integer(query, "max_bytes", 2_000_000, 5_000_000, minimum=16_384),
                     include_bootstrap=_query_flag(query, "include_bootstrap", "1"),
+                    files_dir=raw_files_dir,
                 )
             else:
                 self._error(HTTPStatus.NOT_FOUND, "Endpoint not found")

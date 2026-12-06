@@ -22,6 +22,12 @@ from .dsh_runner import DshRunner
 from . import dsh_sessions
 from .git_utils import capture_git_snapshot, collect_git_changes, get_git_branch, is_git_repo
 from .receipt import MIN_RECEIPT_CHARS, format_receipt
+from .workspace_snapshot import (
+    build_task_artifacts,
+    capture_multi_snapshot,
+    diff_workspace_snapshots,
+    extract_target_dirs_from_text,
+)
 
 BACKENDS = ("codex", "dsh")
 
@@ -195,9 +201,10 @@ class BridgeState:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self._path.parent,
                                              prefix=self._path.stem + "-", suffix=".tmp", delete=False) as handle:
                 temporary_path = handle.name
+                saved_history = [{k: v for k, v in item.items() if k != "artifacts"} for item in self.history]
                 json.dump({"thread_id": self.thread_id, "thread_sandbox": self.thread_sandbox,
                            "active_session_id": self.active_session["id"] if self.active_session else None,
-                           "history": list(self.history)}, handle, ensure_ascii=True)
+                           "history": saved_history}, handle, ensure_ascii=True)
             os.replace(temporary_path, self._path)
             temporary_path = None
         except OSError as exc:
@@ -248,7 +255,7 @@ class BridgeState:
     def _task_overview(task: dict | None, include_receipt: bool = False) -> dict | None:
         if task is None:
             return None
-        detail_fields = {"logs", "git_before", "git_after", "git_changes", "stderr"}
+        detail_fields = {"logs", "git_before", "git_after", "git_changes", "stderr", "artifacts"}
         if not include_receipt:
             detail_fields.add("receipt")
         overview = copy.deepcopy({key: value for key, value in task.items() if key not in detail_fields})
@@ -352,18 +359,21 @@ class BridgeState:
             self._check_session_scope(session)
         return codex_sessions._build_handoff(session, lang, max_chars, include_bootstrap)
 
-    def session_transcript(self, session_id: str, *, lang: str, max_bytes: int, include_bootstrap: bool) -> dict:
+    def session_transcript(self, session_id: str, *, lang: str, max_bytes: int, include_bootstrap: bool,
+                           files_dir: str | None = None) -> dict:
         with self._lock:
             backend = self.backend
         if backend == "dsh":
             session = dsh_sessions.get_dsh_session(session_id, self.dsh_home, dsh_bin=self.dsh_bin)
             with self._lock:
                 self._check_session_scope(session)
-            return dsh_sessions.build_dsh_transcript(session, lang, max_bytes, include_bootstrap, dsh_bin=self.dsh_bin)
+            return dsh_sessions.build_dsh_transcript(
+                session, lang, max_bytes, include_bootstrap, dsh_bin=self.dsh_bin, files_dir=files_dir
+            )
         session = codex_sessions.get_codex_session(session_id, self.codex_home)
         with self._lock:
             self._check_session_scope(session)
-        return codex_sessions._build_full_transcript(session, lang, max_bytes, include_bootstrap)
+        return codex_sessions._build_full_transcript(session, lang, max_bytes, include_bootstrap, files_dir=files_dir)
 
     def list_workspaces(self, limit: int = 12) -> dict:
         with self._lock:
@@ -576,35 +586,68 @@ class BridgeState:
                     self.publish(event_type, event)
 
         git_before, git_after, git_changes = {}, {}, {}
+        ws_before, ws_after = {}, {}
+        watched_extra_dirs = extract_target_dirs_from_text(task["prompt"], self.cwd)
         try:
             git_before = capture_git_snapshot(self.cwd)
+            ws_before = capture_multi_snapshot(self.cwd, watched_extra_dirs)
             result = runner.run(task["prompt"], thread_id=task["thread_id"], new_thread=new_thread,
                                 event_callback=on_event)
             git_after = capture_git_snapshot(self.cwd)
             git_changes = collect_git_changes(self.cwd)
+            post_dirs = list(watched_extra_dirs)
+            for extra in extract_target_dirs_from_text(result.summary, self.cwd):
+                if extra not in post_dirs:
+                    post_dirs.append(extra)
+            ws_after = capture_multi_snapshot(self.cwd, post_dirs)
         except Exception as exc:
             LOGGER.exception("Codex task %s failed", task_id)
             result = RunResult(thread_id=task["thread_id"], stderr=str(exc))
             on_event("task_log", {"stream": "bridge", "message": str(exc)})
 
         duration = time.monotonic() - started
+        backend = task.get("backend", "codex")
+        file_changes = diff_workspace_snapshots(ws_before, ws_after, result.file_changes, cwd=self.cwd)
+        artifacts = build_task_artifacts(self.cwd, file_changes, task_id=task_id, backend=backend)
+        artifacts_meta = (
+            {
+                "filename": artifacts["filename"],
+                "mime_type": artifacts["mime_type"],
+                "created": artifacts["created"],
+                "modified": artifacts["modified"],
+                "deleted": artifacts["deleted"],
+                "included_files": artifacts["included_files"],
+                "file_count": len(artifacts.get("files") or []),
+                "batch_size": artifacts.get("batch_size", 8),
+                "batch_count": artifacts.get("batch_count", 0),
+                "bytes": artifacts["bytes"],
+            }
+            if artifacts
+            else None
+        )
         receipt = format_receipt(
             result.status, duration, result.exit_code,
             result.thread_id if valid_thread_id(result.thread_id) else task["thread_id"], result.summary,
             result.commands, git_changes, result.stderr, limit,
-            backend=task.get("backend", "codex"),
+            backend=backend,
+            reasoning=result.reasoning,
+            file_changes=file_changes,
+            artifacts_filename=artifacts["filename"] if artifacts else None,
+            artifacts_inline=(artifacts["inline_preview"] if artifacts else ""),
         )
         with self._lock:
             if result.thread_id:
                 self._update_thread(task, result.thread_id)
             task.update(status=result.status, finished_at=_timestamp(), duration=duration, exit_code=result.exit_code,
                         usage=result.usage, receipt=receipt, stderr=result.stderr, git_before=git_before,
-                        git_after=git_after, git_changes=git_changes)
+                        git_after=git_after, git_changes=git_changes, reasoning=result.reasoning,
+                        file_changes=file_changes, artifacts=artifacts, artifacts_meta=artifacts_meta)
             self.history.appendleft(task)
             self.current_task = self._runner = self._worker = None
             self._save()
             self.publish("task_finished", {"task_id": task_id, "status": result.status,
-                                           "receipt": receipt, "task": self._task_overview(task)})
+                                           "receipt": receipt, "artifacts_meta": artifacts_meta,
+                                           "task": self._task_overview(task)})
 
     def _update_thread(self, task: dict, thread_id: str | None) -> None:
         if not valid_thread_id(thread_id):

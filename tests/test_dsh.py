@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import http.client
 import json
 import os
@@ -64,7 +66,7 @@ class DeepSeekHarnessTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.dsh_home = self.root / ".dsh"
         self.ws = self.root / "project_dsh"
         self.ws.mkdir()

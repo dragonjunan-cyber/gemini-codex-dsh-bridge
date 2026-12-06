@@ -114,7 +114,7 @@ class CodexRunnerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="gcb-test-")
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.cwd = self.root / "work & space"
         self.cwd.mkdir()
         self.binary = make_fake_codex(self.root)
