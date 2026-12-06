@@ -126,7 +126,7 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(info["cwd_locked"])
         self.assertIsNone(info["active_session"])
         self.assertEqual(info["codex_version"], "fake 1.0")
-        self.assertEqual(info["defaults"]["timeout_seconds"], 600)
+        self.assertEqual(info["defaults"]["timeout_seconds"], 1200)
         self.assertEqual(info["defaults"]["sandbox"], "danger-full-access")
         self.assertFalse(info["is_git_repo"])
         status, git, _ = self.request("GET", "/api/git/diff")

@@ -49,7 +49,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="Codex sandbox mode (default: %(default)s, full access without sandbox)")
     parser.add_argument("--model", help="Codex model override")
     parser.add_argument("--effort", help="Codex model reasoning effort override")
-    parser.add_argument("--timeout", type=_positive_seconds, default=600, help="Task timeout in seconds")
+    parser.add_argument("--timeout", type=_positive_seconds, default=1200, help="Task timeout in seconds")
     parser.add_argument("--max-receipt-chars", type=_receipt_limit, default=6000)
     parser.add_argument("--persist-state", action="store_true", help="Save thread and history under ~/.gemini-codex-bridge")
     return parser

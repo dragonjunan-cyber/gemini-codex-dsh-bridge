@@ -191,7 +191,7 @@ class _DshEventStream:
 class DshRunner:
     def __init__(self, dsh_bin: str, cwd: str, sandbox: str | None = "danger-full-access",
                  model: str | None = None, effort: str | None = None,
-                 thread_id: str | None = None, timeout_seconds: float = 600,
+                 thread_id: str | None = None, timeout_seconds: float = 1200,
                  dsh_home: str | None = None):
         if thread_id is not None and not valid_thread_id(thread_id):
             raise ValueError(f"Invalid DeepSeek Harness session ID: {thread_id!r}")

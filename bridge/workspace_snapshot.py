@@ -188,7 +188,8 @@ def diff_workspace_snapshots(
             continue
         target_file = Path(rel) if Path(rel).is_absolute() else (root / rel if root is not None else None)
         if target_file is not None and not target_file.exists():
-            deleted.add(rel)
+            if rel in before:
+                deleted.add(rel)
         elif rel in before:
             modified.add(rel)
         else:
@@ -201,8 +202,24 @@ def diff_workspace_snapshots(
     }
 
 
+_SYSTEM_DIR_PREFIXES_WIN = (
+    "c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata",
+    "c:\\$recycle.bin", "c:\\system volume information",
+)
+_SYSTEM_DIR_PREFIXES_POSIX = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/system", "/library", "/proc", "/sys", "/dev")
+
+
+def _is_system_dir(path: Path) -> bool:
+    s = str(path).lower() if os.name == "nt" else str(path)
+    prefixes = _SYSTEM_DIR_PREFIXES_WIN if os.name == "nt" else _SYSTEM_DIR_PREFIXES_POSIX
+    for pref in prefixes:
+        if s == pref or s.startswith(pref + os.sep) or s.startswith(pref + "/"):
+            return True
+    return False
+
+
 def extract_target_dirs_from_text(text: str, cwd: str | None = None) -> list[Path]:
-    """Extract candidate external directories referenced in a task prompt/output (even if not created yet)."""
+    """Extract candidate external directories referenced in a task prompt (never OS/system dirs)."""
     if not text or not text.strip():
         return []
     cwd_root = Path(cwd).resolve() if cwd and os.path.isdir(cwd) else None
@@ -223,8 +240,8 @@ def extract_target_dirs_from_text(text: str, cwd: str | None = None) -> list[Pat
             target = target.resolve()
         except OSError:
             continue
-        # Never scan filesystem root (e.g. C:\ or /)
-        if target.parent == target:
+        # Never scan filesystem root (e.g. C:\ or /) or OS system directories.
+        if target.parent == target or _is_system_dir(target):
             continue
         if cwd_root is not None:
             try:

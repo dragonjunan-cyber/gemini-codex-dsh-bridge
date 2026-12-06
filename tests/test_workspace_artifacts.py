@@ -330,6 +330,45 @@ class WorkspaceArtifactsTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_read_only_and_summary_system_paths_never_produce_false_artifacts(self):
+        ext_existing = self.root / "preexisting_dir"
+        ext_existing.mkdir()
+        (ext_existing / "sys_file.ini").write_text("secret=1\n", encoding="utf-8")
+
+        class SummaryMentionsDirRunner:
+            def __init__(self, codex_bin, cwd, **kwargs):
+                pass
+
+            def run(self, prompt, *, thread_id=None, new_thread=False, event_callback=None):
+                return RunResult(
+                    status="ok", exit_code=0, duration=0.1, thread_id="thread-ro-1",
+                    summary=f"Found python in {ext_existing} and C:\\Windows\\System32\\cmd.exe",
+                )
+
+            def cancel(self):
+                return False
+
+        state = BridgeState(str(self.ws), "fake-codex", codex_version="1.0", token="TOK",
+                            runner_factory=SummaryMentionsDirRunner)
+        sub = state.subscribe()
+        self.addCleanup(state.unsubscribe, sub)
+
+        # Even in non-read-only mode, a dir only mentioned in summary (not before) must NOT be diffed as newly created!
+        state.start_task("Check python version", sandbox="danger-full-access")
+        while True:
+            ev_type, ev_data = sub.get(timeout=5)
+            if ev_type == "task_finished":
+                self.assertIsNone(ev_data["artifacts_meta"])
+                break
+
+        # In read-only mode, artifacts are skipped completely.
+        state.start_task(f"Inspect {ext_existing}", sandbox="read-only", new_thread=True)
+        while True:
+            ev_type, ev_data = sub.get(timeout=5)
+            if ev_type == "task_finished":
+                self.assertIsNone(ev_data["artifacts_meta"])
+                break
+
 
 if __name__ == "__main__":
     unittest.main()

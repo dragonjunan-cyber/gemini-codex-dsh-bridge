@@ -123,7 +123,7 @@ def _check_receipt_limit(limit: int) -> None:
 class BridgeState:
     def __init__(self, cwd: str | None, codex_bin: str | None, codex_version: str | None = None,
                  sandbox: str = "danger-full-access", model: str | None = None, effort: str | None = None,
-                 timeout_seconds: float = 600, max_receipt_chars: int = 6000, token: str = "",
+                 timeout_seconds: float = 1200, max_receipt_chars: int = 6000, token: str = "",
                  persist_state: bool = False, runner_factory=None, *, codex_home=None, cwd_locked: bool | None = None,
                  backend: str = "codex", dsh_bin: str | None = None, dsh_version: str | None = None,
                  dsh_home=None, dsh_runner_factory=None):
@@ -655,19 +655,18 @@ class BridgeState:
 
         git_before, git_after, git_changes = {}, {}, {}
         ws_before, ws_after = {}, {}
-        watched_extra_dirs = extract_target_dirs_from_text(task["prompt"], self.cwd)
+        is_read_only = task.get("sandbox") == "read-only"
+        watched_extra_dirs = [] if is_read_only else extract_target_dirs_from_text(task["prompt"], self.cwd)
         try:
             git_before = capture_git_snapshot(self.cwd)
-            ws_before = capture_multi_snapshot(self.cwd, watched_extra_dirs)
+            if not is_read_only:
+                ws_before = capture_multi_snapshot(self.cwd, watched_extra_dirs)
             result = runner.run(task["prompt"], thread_id=task["thread_id"], new_thread=new_thread,
                                 event_callback=on_event)
             git_after = capture_git_snapshot(self.cwd)
             git_changes = collect_git_changes(self.cwd)
-            post_dirs = list(watched_extra_dirs)
-            for extra in extract_target_dirs_from_text(result.summary, self.cwd):
-                if extra not in post_dirs:
-                    post_dirs.append(extra)
-            ws_after = capture_multi_snapshot(self.cwd, post_dirs)
+            if not is_read_only:
+                ws_after = capture_multi_snapshot(self.cwd, watched_extra_dirs)
         except Exception as exc:
             LOGGER.exception("Codex task %s failed", task_id)
             result = RunResult(thread_id=task["thread_id"], stderr=str(exc))
@@ -675,7 +674,11 @@ class BridgeState:
 
         duration = time.monotonic() - started
         backend = task.get("backend", "codex")
-        file_changes = diff_workspace_snapshots(ws_before, ws_after, result.file_changes, cwd=self.cwd)
+        file_changes = (
+            {"created": [], "modified": [], "deleted": []}
+            if is_read_only
+            else diff_workspace_snapshots(ws_before, ws_after, result.file_changes, cwd=self.cwd)
+        )
         artifacts = build_task_artifacts(self.cwd, file_changes, task_id=task_id, backend=backend)
         artifacts_meta = (
             {

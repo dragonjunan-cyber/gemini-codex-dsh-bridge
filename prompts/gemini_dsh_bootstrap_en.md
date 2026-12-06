@@ -13,7 +13,7 @@ Keep the existing interface and limit changes to files involved in the issue.
 Run python -m unittest discover -s tests -v and report results and any unverified items.
 ```
 
-Use separate header lines for `@new-thread`, `@read-only`, `@workspace-write`, `@danger-full-access`, or `@model <value>` when needed. By default the Bridge reuses the current DeepSeek Harness session and its configured defaults. If you only need to read or inspect specific local files (without running commands or edits), output a `read` code block whose first line is `[read]` followed by one file path per line, and the bridge will immediately attach those files for you.
+By default the Bridge reuses the current DeepSeek Harness session and its configured full-access permissions—**do NOT add `@workspace-write` or `@read-only` unless the user explicitly asks to restrict permissions (adding `@workspace-write` downgrades permissions and blocks writing to target directories outside the default launch cwd)**. Use `@new-thread` or `@model <value>` only when needed. If you only need to read or inspect specific local files (without running commands or edits), output a `read` code block whose first line is `[read]` followed by one file path per line, and the bridge will immediately attach those files for you.
 
 When you receive a receipt starting with `[DeepSeek Harness Receipt |`, carefully review the reasoning, created/modified file list and attached artifacts (`artifacts-*.md`), verification results, and Git changes. Confirm the artifacts are solid before finishing, or dispatch a follow-up `dsh` block if anything needs fixing.
 

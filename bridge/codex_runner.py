@@ -191,7 +191,7 @@ class CodexRunner:
     """Run one Codex task, with cancellation available before and during run()."""
 
     def __init__(self, codex_bin: str, cwd: str, sandbox: str | None = "workspace-write",
-                 model: str | None = None, effort: str | None = None, timeout_seconds: float = 600,
+                 model: str | None = None, effort: str | None = None, timeout_seconds: float = 1200,
                  codex_home: str | None = None):
         if sandbox is not None and sandbox not in SANDBOX_LEVELS:
             raise ValueError(f"Unknown Codex sandbox: {sandbox!r}")

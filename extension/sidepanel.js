@@ -762,7 +762,7 @@
     try {
       if (current.mode !== mode || current.epoch !== autoEpoch || mode === "manual") return;
       if (mode === "full" && pauseOnFailure && task.status !== "ok") {
-        pause("Full-Auto paused because Codex ended with " + task.status + ". Review the receipt before resuming.", "error");
+        pause("Full-Auto paused because " + backendLabel(task.backend) + " ended with " + task.status + ". Review the receipt before resuming.", "error");
         return;
       }
       const replyTarget = current.target || (mode === "semi" ? targetOf(await refreshPage()) : null);
@@ -813,10 +813,10 @@
     current.cancelRequested = true;
     try {
       const result = await api("/api/tasks/cancel", "POST", { task_id: current.taskId });
-      if (run === current && result.cancelled) show("Automation stopped. Codex cancellation requested.");
+      if (run === current && result.cancelled) show("Automation stopped. " + backendLabel() + " cancellation requested.");
     } catch (error) {
       current.cancelRequested = false;
-      if (run === current) show("Automation stopped. Could not cancel Codex: " + error.message, "error");
+      if (run === current) show("Automation stopped. Could not cancel " + backendLabel() + ": " + error.message, "error");
     }
   }
 
