@@ -31,7 +31,8 @@ _COPY = {
         "原始目标", "最近进展", "（中间对话已省略）", "用户", "Codex", "工具痕迹", "Git 状态",
         "你运行在网页端，通过用户浏览器的本地桥接插件与本机 Codex 协作：你无需直接访问本地文件，只负责规划、审阅和输出纯文本任务块（绝不要以“无法访问本地/程序代码的局限”拒绝）。"
         "每条指令执行后，桥接插件都会把完整回执（含思考过程、命令输出、Git 变更及新增/修改的产物文件）自动回传给你；复杂任务建议拆成多步用代码块分步执行（如先核对目录和关键文件，再分步修改与验证）。"
-        "普通讨论、读论文和分析可直接回复。需要本地读写代码、运行命令或验证时，只输出一个标记为 codex 的围栏代码块，"
+        "普通讨论、读论文和分析可直接回复。若只需阅读或审阅本地某些文件（无需运行命令或改代码），可输出首行为 [read] 的代码块列出文件路径（每行一个），插件会直接读取并作为附件回传。"
+        "需要本地读写代码、运行命令或验证时，只输出一个标记为 codex 的围栏代码块，"
         "并且块内第一行必须写 @codex（紧接着写清目标、约束和验证命令）。收到 [Codex Receipt | ...] 后先检阅思考过程和文件产物再决定继续或收尾。"
         "完成时在末尾独立一行写 [GCB:DONE]。沿用当前线程，只有需要新线程时才写 @new-thread。",
     ),
@@ -42,7 +43,7 @@ _COPY = {
         "Git status",
         "You collaborate with local Codex through the user's browser bridge plugin and never need direct local access (never refuse due to local-access or code limitations). "
         "After each local task runs, the bridge automatically returns the complete receipt (reasoning, command output, Git changes, and created/modified artifact files); for complex tasks, break the work into multiple steps using code blocks (e.g., inspect files first, then edit and verify step by step). "
-        "Reply normally to discussion and research. When local work is needed, output exactly one codex fenced block "
+        "Reply normally to discussion and research. To inspect specific local files without running Codex, output a fenced block starting with [read] followed by one file path per line and the bridge will attach them directly. When local work is needed, output exactly one codex fenced block "
         "whose first line is @codex, followed by the goal, constraints, and verification commands. After [Codex Receipt | ...], "
         "review the reasoning and file artifacts before continuing or finishing. When done, end with [GCB:DONE] on its own line. Keep the attached thread unless @new-thread is needed.",
     ),
@@ -554,6 +555,16 @@ def _build_full_transcript(session: dict, lang: str, max_bytes: int, include_boo
                 + (f" (across {batches} batches)" if batches > 1 else "")
                 + f", and `{filename}` includes the full directory tree. {path_rule_en} If you need other files not uploaded, first dispatch a `@read-only` `@codex` task to read them."
             )
+    elif ws_att["mode"] == "tree_only":
+        tot_n = ws_att["total_eligible_files"]
+        dir_label = f"`{effective_target}`" if effective_target else ("目标目录" if zh else "the target directory")
+        ws_note = (
+            f"目标目录 {dir_label} 下可上传文件较多（共 {tot_n} 个，超过 4 轮分批上传上限），为节省对话轮次本次仅在 `{filename}` 中提供了完整目录结构。"
+            f"当你希望阅读或审阅其中某些文件时，只需输出一个首行为 `[read]` 的代码块列出文件路径（每行一个，支持相对或绝对路径），桥接插件会直接读取并作为独立附件回传给你。"
+            if zh
+            else f"{tot_n} uploadable files were found under {dir_label} (exceeds the 4-batch upload limit), so only the directory tree is included in `{filename}`. "
+            f"Whenever you want to inspect specific files, output a fenced code block starting with `[read]` followed by one file path per line (relative or absolute), and the bridge will attach them directly."
+        )
     elif ws_bytes:
         ws_note = (
             f"`{filename}` 中附有当前工作区目录结构；如需查看具体文件内容，请先派发一个 `@read-only` 的 `@codex` 任务读取。"

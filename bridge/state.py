@@ -27,6 +27,7 @@ from .workspace_snapshot import (
     capture_multi_snapshot,
     diff_workspace_snapshots,
     extract_target_dirs_from_text,
+    read_requested_files,
 )
 
 BACKENDS = ("codex", "dsh")
@@ -154,6 +155,7 @@ class BridgeState:
         self.history: deque[dict] = deque(maxlen=50)
         self._persist_state = persist_state
         self._path = _state_path(self.cwd) if persist_state and self.cwd else None
+        self.last_files_dir: str | None = None
         self._runner_factory = runner_factory or CodexRunner
         self._dsh_runner_factory = dsh_runner_factory or DshRunner
         self._runner: CodexRunner | DshRunner | None = None
@@ -367,13 +369,19 @@ class BridgeState:
             session = dsh_sessions.get_dsh_session(session_id, self.dsh_home, dsh_bin=self.dsh_bin)
             with self._lock:
                 self._check_session_scope(session)
-            return dsh_sessions.build_dsh_transcript(
+            result = dsh_sessions.build_dsh_transcript(
                 session, lang, max_bytes, include_bootstrap, dsh_bin=self.dsh_bin, files_dir=files_dir
             )
-        session = codex_sessions.get_codex_session(session_id, self.codex_home)
-        with self._lock:
-            self._check_session_scope(session)
-        return codex_sessions._build_full_transcript(session, lang, max_bytes, include_bootstrap, files_dir=files_dir)
+        else:
+            session = codex_sessions.get_codex_session(session_id, self.codex_home)
+            with self._lock:
+                self._check_session_scope(session)
+            result = codex_sessions._build_full_transcript(session, lang, max_bytes, include_bootstrap, files_dir=files_dir)
+        eff = (result.get("workspace_context") or {}).get("effective_cwd")
+        if eff and os.path.isdir(eff):
+            with self._lock:
+                self.last_files_dir = eff
+        return result
 
     def list_workspaces(self, limit: int = 12) -> dict:
         with self._lock:
@@ -486,7 +494,8 @@ class BridgeState:
 
     def start_task(self, prompt: str, *, new_thread: bool = False, sandbox: str | None = None,
                    model: str | None = None, effort: str | None = None,
-                   max_receipt_chars: int | None = None, source=None, binding_id: str | None = None) -> dict:
+                   max_receipt_chars: int | None = None, source=None, binding_id: str | None = None,
+                   read_files: bool = False) -> dict:
         with self._lock:
             if self.current_task is not None or self._closing:
                 raise BusyError("The Bridge is shutting down" if self._closing else "A Codex task is already running")
@@ -509,6 +518,22 @@ class BridgeState:
                 self.active_session = None
             thread_id = None if new_thread else self.thread_id
             backend = self.backend
+            is_read = bool(read_files) or prompt.lstrip().lower().startswith("[read]")
+            if is_read:
+                task = {"task_id": uuid.uuid4().hex, "status": "running", "prompt": prompt, "source": source,
+                        "backend": backend, "thread_id": thread_id, "sandbox": "read-only", "read_files": True,
+                        "started_at": _timestamp(), "finished_at": None,
+                        "duration": None, "exit_code": None, "usage": {}, "logs": [], "receipt": None}
+                overview = self._task_overview(task)
+                worker = threading.Thread(target=self._run_read_task, args=(task, limit), name="gcb-read")
+                self.current_task, self._runner, self._worker = task, None, worker
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self.current_task = self._runner = self._worker = None
+                    raise
+                self.publish("task_started", {"task_id": task["task_id"], "task": overview})
+                return overview
             if backend == "dsh":
                 if not self.dsh_bin:
                     raise ValueError("DeepSeek Harness (`dsh`) is not installed or configured.")
@@ -552,6 +577,49 @@ class BridgeState:
                 raise
             self.publish("task_started", {"task_id": task["task_id"], "task": overview})
             return overview
+
+    def _run_read_task(self, task: dict, limit: int) -> None:
+        task_id = task["task_id"]
+        started = time.monotonic()
+        with self._lock:
+            extra_roots = [self.last_files_dir] if self.last_files_dir else []
+            cwd = self.cwd
+        read_res = read_requested_files(task["prompt"], cwd, extra_roots=extra_roots, task_id=task_id)
+        duration = time.monotonic() - started
+        backend = task.get("backend", "codex")
+        artifacts = read_res.get("artifacts")
+        artifacts_meta = (
+            {
+                "filename": artifacts["filename"],
+                "mime_type": artifacts["mime_type"],
+                "created": [],
+                "modified": [],
+                "deleted": [],
+                "included_files": artifacts["included_files"],
+                "file_count": len(artifacts.get("files") or []),
+                "batch_size": artifacts.get("batch_size", 8),
+                "batch_count": artifacts.get("batch_count", 0),
+                "bytes": artifacts["bytes"],
+            }
+            if artifacts
+            else None
+        )
+        status = read_res["status"]
+        exit_code = 0 if status == "ok" else 1
+        receipt = format_receipt(
+            status, duration, exit_code, task.get("thread_id"),
+            read_res["summary"], [], {}, "", limit,
+            backend=backend,
+        )
+        with self._lock:
+            task.update(status=status, finished_at=_timestamp(), duration=duration, exit_code=exit_code,
+                        usage={}, receipt=receipt, stderr="", artifacts=artifacts, artifacts_meta=artifacts_meta)
+            self.history.appendleft(task)
+            self.current_task = self._runner = self._worker = None
+            self._save()
+            self.publish("task_finished", {"task_id": task_id, "status": status,
+                                           "receipt": receipt, "artifacts_meta": artifacts_meta,
+                                           "task": self._task_overview(task)})
 
     def _run_task(self, task: dict, runner: CodexRunner, new_thread: bool, limit: int) -> None:
         task_id = task["task_id"]

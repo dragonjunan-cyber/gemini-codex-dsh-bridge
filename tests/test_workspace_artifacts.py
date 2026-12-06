@@ -268,6 +268,68 @@ class WorkspaceArtifactsTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_over_four_batches_switches_to_tree_only_and_read_block_fetches_files(self):
+        # Create 35 files (> 4 batches * 8 = 32)
+        for i in range(35):
+            (self.ws / f"item_{i:02d}.py").write_text(f"N = {i}\n", encoding="utf-8")
+
+        att = collect_workspace_attachments(str(self.ws), lang="zh")
+        self.assertEqual(att["mode"], "tree_only")
+        self.assertEqual(att["files"], [])
+        self.assertEqual(att["batch_count"], 0)
+        self.assertEqual(att["total_eligible_files"], 35)
+        self.assertIn("[read]", att["tree_markdown"])
+        self.assertIn("item_00.py", att["tree_markdown"])
+
+        # Verify [read] fast path in BridgeState never launches Codex/DSH runner
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("Runner should not be invoked for [read] tasks")
+
+        state = BridgeState(str(self.ws), "fake-codex", codex_version="1.0", token="TOK",
+                            runner_factory=fail_if_called)
+        server = create_server(state, port=0)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(3)))
+
+        sub = state.subscribe()
+        self.addCleanup(state.unsubscribe, sub)
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request(
+                "POST", "/api/tasks",
+                json.dumps({"prompt": "item_01.py\n- `item_34.py` # inspect last\nmissing.py", "read_files": True}),
+                {"Authorization": "Bearer TOK"},
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 202)
+            task_id = json.loads(resp.read())["task"]["task_id"]
+        finally:
+            conn.close()
+
+        finished = None
+        while True:
+            ev_type, ev_data = sub.get(timeout=5)
+            if ev_type == "task_finished":
+                finished = ev_data
+                break
+        self.assertEqual(finished["status"], "ok")
+        self.assertEqual(finished["artifacts_meta"]["file_count"], 2)
+        self.assertIn("missing.py", finished["receipt"])
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request("GET", f"/api/tasks/{task_id}/artifacts", headers={"Authorization": "Bearer TOK"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            art = json.loads(resp.read())
+            by_name = {f["filename"]: f["content"] for f in art["files"]}
+            self.assertEqual(by_name["item_01.py"].strip(), "N = 1")
+            self.assertEqual(by_name["item_34.py"].strip(), "N = 34")
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

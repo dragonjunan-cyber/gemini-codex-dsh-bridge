@@ -129,7 +129,7 @@
     for (const { button, available } of sessionButtons) button.disabled = bindingDisabled || !available;
     byId("disconnect").disabled = !settings.reconnect;
     byId("reset-thread").disabled = bindingDisabled || !info.thread_id;
-    byId("run").textContent = "▶ Run in " + label;
+    byId("run").textContent = selection?.options?.read_files ? "📖 读取文件并回传 Gemini" : ("▶ Run in " + label);
     byId("run").disabled = bindingDisabled || !info.cwd || !byId("prompt").value.trim();
     byId("skip").disabled = !selection && !byId("prompt").value.trim();
     byId("queue-count").hidden = !selection && !queue.length;
@@ -645,6 +645,15 @@
     return result;
   }
 
+  const BATCH_GAP_MS = 2000;
+
+  async function pauseBetweenBatches(isActive, ms = BATCH_GAP_MS) {
+    const deadline = performance.now() + ms;
+    while (isActive() && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(200, Math.max(0, deadline - performance.now()))));
+    }
+  }
+
   async function waitForGeminiReply(target, previousCount, isActive) {
     const deadline = performance.now() + REPLY_TIMEOUT_MS;
     let generating = false;
@@ -713,6 +722,8 @@
             log("等待 Gemini 回复本批产物审阅超时或已中止。", "error");
             return { attached: false, fileCount: 0, batches: batches.length, target: liveTarget };
           }
+          await pauseBetweenBatches(isActive);
+          if (!isActive()) return { attached: false, fileCount: 0, batches: batches.length, target: liveTarget };
         }
       }
 
@@ -1157,6 +1168,9 @@
           show("已发送第 " + (index + 1) + "/" + batches.length + " 批工作区文件，等待 Gemini 确认…");
           await waitForTranscriptReply(job, current, status.responseCount);
           if (!current()) return;
+          show("等待 2 秒后继续上传下一批文件…");
+          await pauseBetweenBatches(current);
+          if (!current()) return;
         }
       }
 
@@ -1544,7 +1558,11 @@
       preview(candidate);
     } else {
       stage(candidate);
-      void dispatchNext();
+      if (event === "NEW_CODEX_TASK" && !data.preexisting && candidate.options?.read_files && mode === "semi") {
+        void submit(candidate.prompt, candidate.options, candidate);
+      } else {
+        void dispatchNext();
+      }
     }
   }
 

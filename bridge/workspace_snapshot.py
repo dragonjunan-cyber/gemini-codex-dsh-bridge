@@ -68,6 +68,7 @@ _EXT_MIME = {
 }
 
 MAX_WORKSPACE_ATTACHMENTS_PER_BATCH = 8
+MAX_WORKSPACE_AUTO_BATCHES = 4
 
 
 def _norm_rel(path: str) -> str:
@@ -646,11 +647,12 @@ def collect_workspace_attachments(
     git_status_short: str = "",
     lang: str = "zh",
     files_dir: str | None = None,
-    max_total_files: int = 40,
+    max_total_files: int | None = None,
     max_total_bytes: int = 2_000_000,
     max_file_bytes: int = 500_000,
     batch_size: int = MAX_WORKSPACE_ATTACHMENTS_PER_BATCH,
-    max_tree_entries: int = 200,
+    max_auto_batches: int = MAX_WORKSPACE_AUTO_BATCHES,
+    max_tree_entries: int = 400,
 ) -> dict:
     """Collect workspace directory tree and standalone uploadable files for Gemini Web.
 
@@ -659,7 +661,11 @@ def collect_workspace_attachments(
     - Otherwise, if the session explicitly references existing external directories/files (e.g. D:\\try)
       while none of `cwd`'s files are mentioned, suggest/retarget to those referenced paths (`retargeted=True`)
       so the UI can ask the user to confirm or override the directory.
-    - All allowed code/text files are returned as individual attachment objects (not merged into one .md).
+    - When eligible files fit within `max_auto_batches` batches (default 4 batches × 8 = 32 files) and
+      `max_total_bytes`, upload all eligible files as individual attachments (`mode='all'`).
+    - When eligible files exceed `max_auto_batches` batches (and `max_total_files` is not explicitly overridden),
+      return ONLY the directory tree (`mode='tree_only'`, `files=[]`) so Gemini can selectively request files
+      using a `[read]` block without wasting many upload turns.
     """
     zh = lang == "zh"
     session_cwd = cwd or ""
@@ -762,7 +768,35 @@ def collect_workspace_attachments(
             eligible.append((rel, full, mtime_ns, size))
             total_eligible_bytes += size
 
-    include_all = len(eligible) <= max_total_files and total_eligible_bytes <= max_total_bytes
+    auto_limit = max(1, batch_size * max_auto_batches)
+    if max_total_files is None and (len(eligible) > auto_limit or total_eligible_bytes > max_total_bytes):
+        tree_heading = "目标目录结构" if zh else "Target Directory Tree"
+        note = (
+            f"> 目录内可上传文件共 {len(eligible)} 个（超过 {max_auto_batches} 轮分批上限），本次仅提供目录结构；"
+            f"请按需使用 `[read]` 代码块列出要阅读的文件路径，桥接插件会自动回传对应文件附件。"
+            if zh
+            else f"> {len(eligible)} uploadable files found (exceeds the {max_auto_batches}-batch limit), so only the directory tree is included. "
+            f"Use a `[read]` code block listing the file paths you want to inspect and the bridge will attach them."
+        )
+        return {
+            "mode": "tree_only",
+            "total_files": len(entries),
+            "total_eligible_files": len(eligible),
+            "included_files": [],
+            "files": [],
+            "batch_size": batch_size,
+            "batch_count": 0,
+            "max_auto_batches": max_auto_batches,
+            "tree": tree_text,
+            "tree_markdown": f"## {tree_heading} ({len(entries)})\n\n{note}\n\n" + _fence_block(tree_text, "text") + "\n\n",
+            "session_cwd": session_cwd,
+            "effective_cwd": effective_root_label,
+            "retargeted": retargeted,
+            "detected_external_dirs": detected_external_dirs,
+        }
+
+    effective_max_files = max_total_files if max_total_files is not None else auto_limit
+    include_all = len(eligible) <= effective_max_files and total_eligible_bytes <= max_total_bytes
     mode = "all" if include_all else "selected"
 
     if include_all:
@@ -795,7 +829,7 @@ def collect_workspace_attachments(
     files: list[dict] = []
     used_bytes = 0
     for rel, full, _, _ in ordered:
-        if len(files) >= max_total_files:
+        if len(files) >= effective_max_files:
             break
         text, note = _read_text_file(full, max_file_bytes)
         if text is None or (note and note.startswith("binary")):
@@ -846,4 +880,184 @@ def collect_workspace_attachments(
         "effective_cwd": effective_root_label,
         "retargeted": retargeted,
         "detected_external_dirs": detected_external_dirs,
+    }
+
+
+def _clean_read_line(line: str) -> str:
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return ""
+    if re.fullmatch(r"\[read\]|@(?:read|codex|dsh|deepseek)", s, re.I):
+        return ""
+    # Strip markdown list bullets / numbering
+    s = re.sub(r"^(?:[-*•]\s+|\d+[.)]\s+)", "", s).strip()
+    # Strip inline comments like "path/to/file.py  # reason"
+    s = re.split(r"\s+(?:#|//|—)\s+", s, maxsplit=1)[0].strip()
+    s = s.strip("`\"'“”‘’")
+    return s
+
+
+def read_requested_files(
+    prompt: str,
+    cwd: str | None,
+    *,
+    extra_roots: list[str | Path] | None = None,
+    task_id: str = "",
+    max_files: int = 32,
+    max_file_bytes: int = 500_000,
+    max_total_bytes: int = 2_000_000,
+    batch_size: int = MAX_WORKSPACE_ATTACHMENTS_PER_BATCH,
+) -> dict:
+    """Read local files requested by Gemini via a `[read]` block and package them as standalone attachments."""
+    search_roots: list[Path] = []
+    for raw_root in list(extra_roots or ()) + ([cwd] if cwd else []):
+        if not raw_root:
+            continue
+        p = Path(os.path.expanduser(str(raw_root)))
+        if p.is_dir():
+            resolved = p.resolve()
+            if resolved not in search_roots:
+                search_roots.append(resolved)
+
+    requested: list[str] = []
+    for line in (prompt or "").splitlines():
+        cleaned = _clean_read_line(line)
+        if cleaned and cleaned not in requested:
+            requested.append(cleaned)
+
+    files: list[dict] = []
+    missing: list[str] = []
+    skipped: list[str] = []
+    dir_listings: list[str] = []
+    used_bytes = 0
+    used_names: set[str] = set()
+
+    def unique_name(rel_or_name: str) -> str:
+        base = _attachment_filename(rel_or_name)
+        if base not in used_names:
+            used_names.add(base)
+            return base
+        stem, suffix = Path(base).stem, Path(base).suffix
+        idx = 2
+        while f"{stem}_{idx}{suffix}" in used_names:
+            idx += 1
+        out = f"{stem}_{idx}{suffix}"
+        used_names.add(out)
+        return out
+
+    def resolve_item(raw: str) -> tuple[Path | None, str]:
+        expanded = os.path.expanduser(raw)
+        p = Path(expanded)
+        if p.is_absolute():
+            try:
+                rp = p.resolve()
+                if rp.exists():
+                    for root in search_roots:
+                        try:
+                            return rp, _norm_rel(str(rp.relative_to(root)))
+                        except ValueError:
+                            continue
+                    return rp, rp.name
+            except OSError:
+                pass
+            return None, raw
+        for root in search_roots:
+            candidate = (root / raw)
+            try:
+                if candidate.exists():
+                    rc = candidate.resolve()
+                    try:
+                        rel = _norm_rel(str(rc.relative_to(root)))
+                    except ValueError:
+                        rel = rc.name
+                    return rc, rel
+            except OSError:
+                continue
+        return None, raw
+
+    for raw in requested:
+        if len(files) >= max_files:
+            skipped.append(f"{raw} (exceeded {max_files}-file limit)")
+            continue
+        resolved, rel_label = resolve_item(raw)
+        if resolved is None:
+            missing.append(raw)
+            continue
+        if resolved.is_dir():
+            sub_entries = _walk_workspace(str(resolved), max_files=100)
+            listing = "\n".join(f"  - {r}" for r, _, _, _ in sub_entries) or "  (empty)"
+            dir_listings.append(f"目录 `{raw}` ({len(sub_entries)} 项):\n{listing}")
+            continue
+        text, note = _read_text_file(resolved, max_file_bytes)
+        if text is None or (note and note.startswith("binary")):
+            skipped.append(f"{raw} ({note or 'unreadable'})")
+            continue
+        encoded_bytes = len(text.encode("utf-8", errors="replace"))
+        if used_bytes + encoded_bytes > max_total_bytes:
+            skipped.append(f"{raw} (exceeded total size limit)")
+            continue
+        ext = resolved.suffix.lower()
+        files.append({
+            "rel_path": raw,
+            "filename": unique_name(rel_label),
+            "mime_type": _EXT_MIME.get(ext, "text/plain"),
+            "content": text,
+            "status": "read",
+            "bytes": encoded_bytes,
+        })
+        used_bytes += encoded_bytes
+
+    batch_count = (len(files) + batch_size - 1) // batch_size if files else 0
+    summary_parts: list[str] = []
+    if files:
+        mapped = [
+            f"- `{f['rel_path']}` → 附件 `{f['filename']}` ({f['bytes']} bytes)"
+            if f["rel_path"] != f["filename"]
+            else f"- `{f['rel_path']}` ({f['bytes']} bytes)"
+            for f in files
+        ]
+        summary_parts.append(
+            f"已读取 {len(files)} 个请求的文件并作为独立附件"
+            + (f"（分 {batch_count} 批）" if batch_count > 1 else "")
+            + "回传：\n"
+            + "\n".join(mapped)
+        )
+    if dir_listings:
+        summary_parts.append("\n\n".join(dir_listings))
+    if missing:
+        summary_parts.append("未找到以下路径：\n" + "\n".join(f"- `{m}`" for m in missing))
+    if skipped:
+        summary_parts.append("以下文件已跳过：\n" + "\n".join(f"- `{s}`" for s in skipped))
+    if not summary_parts:
+        summary_parts.append("未在 `[read]` 块中解析到有效文件路径。")
+
+    short_id = re.sub(r"[^a-zA-Z0-9_-]", "", task_id[:8]) or "latest"
+    summary_text = "\n\n".join(summary_parts)
+    artifacts = (
+        {
+            "filename": f"read-files-{short_id}.md",
+            "mime_type": "text/markdown",
+            "content": f"# Requested Files ({len(files)})\n\n{summary_text}\n",
+            "files": files,
+            "batch_size": batch_size,
+            "batch_count": batch_count,
+            "created": [],
+            "modified": [],
+            "deleted": [],
+            "included_files": [f["rel_path"] for f in files],
+            "omitted_files": skipped,
+            "inline_preview": "",
+            "bytes": used_bytes,
+        }
+        if files
+        else None
+    )
+    return {
+        "status": "ok" if (files or dir_listings) else "failed",
+        "files": files,
+        "missing": missing,
+        "skipped": skipped,
+        "dir_listings": dir_listings,
+        "summary": summary_text,
+        "artifacts": artifacts,
     }

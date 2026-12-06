@@ -325,6 +325,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         new_thread = task.get("new_thread", False)
         if not isinstance(new_thread, bool):
             raise ValueError("new_thread must be a boolean")
+        read_files = task.get("read_files", False)
+        if not isinstance(read_files, bool):
+            raise ValueError("read_files must be a boolean")
         sandbox = task.get("sandbox")
         if sandbox is not None and sandbox not in SANDBOXES:
             raise ValueError("sandbox must be one of " + ", ".join(SANDBOXES))
@@ -341,7 +344,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         binding_id = task.get("binding_id")
         if binding_id is not None and (not isinstance(binding_id, str) or not binding_id):
             raise ValueError("binding_id must be a nonempty string.")
-        names = ("prompt", "new_thread", "sandbox", "model", "effort", "max_receipt_chars", "source", "binding_id")
+        names = ("prompt", "new_thread", "read_files", "sandbox", "model", "effort", "max_receipt_chars", "source", "binding_id")
         return {name: task[name] for name in names if name in task}
 
     def _with_git_info(self, info: dict) -> dict:

@@ -10,24 +10,34 @@
   "use strict";
 
   const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
-  const TASK_LANGUAGES = new Set(["codex", "codex-task", "dsh", "dsh-task", "deepseek", "deepseek-harness"]);
+  const TASK_LANGUAGES = new Set(["codex", "codex-task", "dsh", "dsh-task", "deepseek", "deepseek-harness", "read", "read-files"]);
 
   function parseCodexBlock(rawText, langHint = "") {
     const lines = String(rawText ?? "").trim().split(/\r\n?|\n/);
     const language = String(langHint).trim().toLowerCase();
-    if (!TASK_LANGUAGES.has(language) && !/^@(?:codex|dsh|deepseek)(?:\s|$)/i.test(lines[0])) {
+    const firstLine = (lines[0] || "").trim();
+    const isReadHeader = /^\[read\](?:\s|$)/i.test(firstLine);
+    if (!TASK_LANGUAGES.has(language) && !/^@(?:codex|dsh|deepseek|read)(?:\s|$)/i.test(firstLine) && !isReadHeader) {
       return null;
     }
 
     const options = {};
+    if (language === "read" || language === "read-files") options.read_files = true;
     let index = 0;
     for (; index < lines.length; index += 1) {
-      const directive = lines[index].trim().match(/^@([\w-]+)(?:[ \t]+(.+))?$/);
+      const trimmed = lines[index].trim();
+      if (/^\[read\]$/i.test(trimmed)) {
+        options.read_files = true;
+        continue;
+      }
+      const directive = trimmed.match(/^@([\w-]+)(?:[ \t]+(.+))?$/);
       if (!directive) break;
       const name = directive[1].toLowerCase();
       const value = directive[2]?.trim();
       if (name === "codex" || name === "dsh" || name === "deepseek") continue;
-      if (name === "new-thread" && !value) {
+      if (name === "read" && !value) {
+        options.read_files = true;
+      } else if (name === "new-thread" && !value) {
         options.new_thread = true;
       } else if (SANDBOXES.has(name) && !value) {
         options.sandbox = name;
@@ -175,7 +185,7 @@
       "运行 python -m unittest discover -s tests -v，并报告结果和任何未验证的事项。",
       "```",
       "",
-      "必要时可在块首用独立行指定 `@new-thread`、`@read-only`、`@workspace-write`、`@model <值>` 或 `@effort <值>`。默认沿用当前 Codex 线程和 Bridge 的配置。只有用户明确授权时才请求 `@danger-full-access`。",
+      "必要时可在块首用独立行指定 `@new-thread`、`@read-only`、`@workspace-write`、`@model <值>` 或 `@effort <值>`。默认沿用当前 Codex 线程和 Bridge 的配置。只有用户明确授权时才请求 `@danger-full-access`。如果仅需阅读或审阅本地某些文件（无需运行命令或改代码），可直接输出首行为 `[read]` 的 `read` 代码块列出文件路径（每行一个），桥接插件会即时读取并以独立附件回传给你。",
       "",
       "收到以 `[Codex Receipt |` 开头的回执后，先仔细检阅思考过程（Reasoning）、新建/修改的文件清单与产物附件（`artifacts-*.md`）、验证结果和 Git 变更。确认产物质量无误后再决定收尾，发现问题或需要继续时用一个新的 `codex` 块派发下一步。对于失败和超时，先判断原因，再决定是否需要另一项任务。",
       "",
@@ -198,7 +208,7 @@
       "Run python -m unittest discover -s tests -v and report results and any unverified items.",
       "```",
       "",
-      "Use separate header lines for `@new-thread`, `@read-only`, `@workspace-write`, `@model <value>`, or `@effort <value>` when needed. By default the Bridge reuses the current Codex thread and its configured defaults. Request `@danger-full-access` only with explicit user authorization.",
+      "Use separate header lines for `@new-thread`, `@read-only`, `@workspace-write`, `@model <value>`, or `@effort <value>` when needed. By default the Bridge reuses the current Codex thread and its configured defaults. Request `@danger-full-access` only with explicit user authorization. If you only need to read or inspect specific local files (without running commands or edits), output a `read` code block whose first line is `[read]` followed by one file path per line, and the bridge will immediately attach those files for you.",
       "",
       "When you receive a receipt starting with `[Codex Receipt |`, carefully review the reasoning, created/modified file list and attached artifacts (`artifacts-*.md`), verification results, and Git changes. Confirm the artifacts are solid before finishing, or dispatch a follow-up `codex` block if anything needs fixing. Diagnose failures or timeouts before deciding whether to send another task.",
       "",
@@ -224,7 +234,7 @@
       "运行 python -m unittest discover -s tests -v，并报告结果和任何未验证的事项。",
       "```",
       "",
-      "必要时可在块首用独立行指定 `@new-thread`、`@read-only`、`@workspace-write`、`@danger-full-access` 或 `@model <值>`。默认沿用当前 DeepSeek Harness 会话和 Bridge 的配置。",
+      "必要时可在块首用独立行指定 `@new-thread`、`@read-only`、`@workspace-write`、`@danger-full-access` 或 `@model <值>`。默认沿用当前 DeepSeek Harness 会话和 Bridge 的配置。如果仅需阅读或审阅本地某些文件（无需运行命令或改代码），可直接输出首行为 `[read]` 的 `read` 代码块列出文件路径（每行一个），桥接插件会即时读取并以独立附件回传给你。",
       "",
       "收到以 `[DeepSeek Harness Receipt |` 开头的回执后，先仔细检阅思考过程（Reasoning）、新建/修改的文件清单与产物附件（`artifacts-*.md`）、验证结果和 Git 变更。确认产物质量无误后再决定收尾，发现问题或需要继续时用一个新的 `dsh` 块派发下一步。",
       "",
@@ -247,7 +257,7 @@
       "Run python -m unittest discover -s tests -v and report results and any unverified items.",
       "```",
       "",
-      "Use separate header lines for `@new-thread`, `@read-only`, `@workspace-write`, `@danger-full-access`, or `@model <value>` when needed. By default the Bridge reuses the current DeepSeek Harness session and its configured defaults.",
+      "Use separate header lines for `@new-thread`, `@read-only`, `@workspace-write`, `@danger-full-access`, or `@model <value>` when needed. By default the Bridge reuses the current DeepSeek Harness session and its configured defaults. If you only need to read or inspect specific local files (without running commands or edits), output a `read` code block whose first line is `[read]` followed by one file path per line, and the bridge will immediately attach those files for you.",
       "",
       "When you receive a receipt starting with `[DeepSeek Harness Receipt |`, carefully review the reasoning, created/modified file list and attached artifacts (`artifacts-*.md`), verification results, and Git changes. Confirm the artifacts are solid before finishing, or dispatch a follow-up `dsh` block if anything needs fixing.",
       "",
