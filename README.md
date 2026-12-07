@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="extension/icons/icon128.png" width="84" height="84" alt="Gemini-Codex Bridge">
+<img src="extension/icons/icon128.png" width="84" height="84" alt="Gemini-Codex-dsh Bridge">
 
-# Gemini-Codex Bridge
+# Gemini-Codex-dsh Bridge
 
 **面向 Gemini 网页版 / PWA 的本地 Agent 桥接插件与可视化侧边栏**
 
@@ -29,7 +29,7 @@
 
 <br>
 
-<img src="docs/assets/preview.png" width="100%" alt="Gemini-Codex Bridge 界面预览">
+<img src="docs/assets/preview.png" width="100%" alt="Gemini-Codex-dsh Bridge 界面预览">
 
 </div>
 
